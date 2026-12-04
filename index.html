@@ -9918,7 +9918,8 @@
             const wall = (db.students || []).filter(s => (s.achievements || []).length)
                 .map(s => ({ admNo: s.admNo, name: s.name, class: s.class, status: s.status || 'active', achievements: s.achievements }));
             const out = {
-                common: { settings, teachers, notices: db.notices || [], dutySchedule: db.dutySchedule || {}, wall },
+                // mediaHash lets a parent's phone reuse the images it already has.
+                common: { settings, teachers, notices: db.notices || [], dutySchedule: db.dutySchedule || {}, wall, mediaHash: pvHash(JSON.stringify(pvClean(media))) },
                 media
             };
             (db.students || []).forEach(s => {
@@ -9980,16 +9981,38 @@
         };
 
         // A parent's own small copy of the database, built from the three documents above.
-        async function loadParentView(role) {
+        function pvFetch(id) {
+            return Promise.all([getDoc(doc(firestore, PV, 'common')), getDoc(doc(firestore, PV, id))]);
+        }
+        // The logo / background / QR images (about half a megabyte) are kept on the phone and only
+        // downloaded again when the office changes them.
+        function pvCachedMedia(hash) {
+            try {
+                const c = JSON.parse(localStorage.getItem('kkhm_pv_media') || 'null');
+                if (c && c.h && c.h === hash) return c.data || {};
+            } catch (e) {}
+            return null;
+        }
+        function pvRefreshMedia(hash) {
+            getDoc(doc(firestore, PV, 'media')).then(m => {
+                const media = m.exists() ? m.data() : {};
+                try { localStorage.setItem('kkhm_pv_media', JSON.stringify({ h: hash, data: media })); } catch (e) {}
+                if (!window.parentView) return;
+                Object.assign(db.settings, media);
+                initBranding();
+                const busy = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+                if (!busy && window.currentUser && window.currentUser.role === 'parent') window.renderApp();
+            }).catch(e => console.warn('KKHM ERP: could not load images', e));
+        }
+
+        async function loadParentView(role, pre) {
             const id = pvStudentId(role.admNo || role.refId);
             if (!id) return false;
-            const [c, m, s] = await Promise.all([
-                getDoc(doc(firestore, PV, 'common')),
-                getDoc(doc(firestore, PV, 'media')).catch(() => null),
-                getDoc(doc(firestore, PV, id))
-            ]);
+            const [c, s] = await (pre && pre.id === id ? pre.p : pvFetch(id));
             if (!c.exists() || !s.exists()) return false;
-            const common = c.data(), mine = s.data(), media = (m && m.exists()) ? m.data() : {};
+            const common = c.data(), mine = s.data();
+            let media = pvCachedMedia(common.mediaHash);
+            if (!media) { media = {}; pvRefreshMedia(common.mediaHash); }
             const own = mine.student;
             if (!own) return false;
             const others = (common.wall || []).filter(w => String(w.admNo).trim() !== String(own.admNo).trim());
@@ -10020,18 +10043,21 @@
         };
 
         // Load the database as the signed-in person (the rules check who is asking).
-        async function loadCloudAsUser() {
+        // pre: reads already started while the role was being checked (see startAuthSession).
+        async function loadCloudAsUser(pre) {
+            pre = pre || {};
             window.parentView = false;
             if (window.authRole && window.authRole.role === 'parent') {
                 try {
-                    if (await loadParentView(window.authRole)) { window.cloudSynced = true; return true; }
+                    if (await loadParentView(window.authRole, pre.parent)) { window.cloudSynced = true; return true; }
                 } catch (e) {
                     console.warn('KKHM ERP: could not load parent view', e);
                 }
                 // Not published yet: fall back to the full copy (only works while the rules still allow it).
+                pre.db = null;
             }
             try {
-                const snap = await getDoc(dbRef);
+                const snap = await (pre.db || getDoc(dbRef));
                 if (snap.exists()) {
                     const data = snap.data();
                     if (data && data.students) {
@@ -10066,8 +10092,23 @@
         }
 
         // After Firebase sign-in (fresh or remembered): check the role, load data, open the app.
-        window.startAuthSession = async function(fbUser, silent) {
+        // Start the data reads while the role is still being checked, guessing from the login name:
+        // parents log in with the admission number (short), teachers with a phone number (10 digits)
+        // and other staff with a name.
+        function prefetchFor(fbUser) {
+            const quiet = p => { p.catch(() => {}); return p; };
+            const name = String((fbUser && fbUser.email) || '').split('@')[0].replace(/\.v\d+$/, '');
+            if (/^\d{1,8}$/.test(name)) {
+                const id = pvStudentId(name);
+                return id ? { parent: { id, p: quiet(pvFetch(id)) } } : {};
+            }
+            return { db: quiet(getDoc(dbRef)) };
+        }
+
+        window.startAuthSession = async function(fbUser, silent, opts) {
+            opts = opts || {};
             let role = null;
+            const pre = prefetchFor(fbUser);
             try {
                 const r = await getDoc(doc(firestore, 'roles', fbUser.uid));
                 role = r.exists() ? r.data() : null;
@@ -10085,9 +10126,11 @@
             }
             window.authRole = role;
             window.authUid = fbUser.uid;
-            localStorage.setItem('kkhm_auth_role', JSON.stringify(role));
+            localStorage.setItem('kkhm_auth_role', JSON.stringify({ ...role, uid: fbUser.uid }));
 
-            await loadCloudAsUser();
+            // A wrong guess is simply not used (the rules refuse a parent the college database anyway).
+            if (role.role === 'parent') pre.db = null; else pre.parent = null;
+            await loadCloudAsUser(pre);
             const cu = buildCurrentUser(role);
             if (!cu) {
                 await window.logout();
@@ -10105,7 +10148,10 @@
             if (ls) ls.classList.add('hidden', 'opacity-0', 'pointer-events-none');
             const appEl = document.getElementById('appContainer');
             if (appEl) appEl.classList.remove('hidden');
+            // When the page was already shown from the saved copy, stay on the tab the person is on.
+            const keepTab = opts.refresh ? window.currentTab : null;
             window.setupNavigation();
+            if (keepTab) window.currentTab = keepTab;
             window.renderApp();
 
             if (cu.role === 'parent') window.loadMyRequests();
@@ -10125,19 +10171,30 @@
             const err = document.getElementById('loginError');
             if (err) err.classList.add('hidden');
             const btn = e.target && e.target.querySelector ? e.target.querySelector('button[type="submit"]') : null;
-            if (btn) btn.disabled = true;
+            const btnHtml = btn ? btn.innerHTML : '';
+            if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>Logging in…'; }
             try {
                 const key = window.authKey(user);
-                let acc = null;
-                if (key) {
-                    try {
-                        const snap = await getDoc(doc(firestore, 'accounts', key));
-                        acc = snap.exists() ? snap.data() : null;
-                    } catch (ex) { acc = null; }
-                }
+                const settle = p => p.then(c => ({ c }), ex => ({ ex }));
+                // Most logins are version 1, so sign in with it at once while the version is looked up.
+                const accP = key
+                    ? getDoc(doc(firestore, 'accounts', key)).then(s => s.exists() ? s.data() : null).catch(() => null)
+                    : Promise.resolve(null);
+                const v1P = key ? settle(signInWithEmailAndPassword(auth, window.authEmail(key, 1), pass)) : null;
+                const acc = await accP;
                 if (acc && acc.v) {
                     try {
-                        const cred = await signInWithEmailAndPassword(auth, window.authEmail(key, acc.v), pass);
+                        let res;
+                        if (Number(acc.v) === 1) {
+                            res = await v1P;
+                        } else {
+                            // An older version: never keep that sign-in, use the current one.
+                            const old = await v1P;
+                            if (old && old.c) await signOut(auth).catch(() => {});
+                            res = await settle(signInWithEmailAndPassword(auth, window.authEmail(key, acc.v), pass));
+                        }
+                        if (res.ex) throw res.ex;
+                        const cred = res.c;
                         localStorage.setItem('kkhm_auth', '1');
                         await window.startAuthSession(cred.user, false);
                         if (window.currentUser) window.showToast('Login successful!');
@@ -10148,11 +10205,13 @@
                     }
                     return;
                 }
+                // No login account: a version-1 sign-in must not stay open.
+                if (v1P) { const r = await v1P; if (r.c) await signOut(auth).catch(() => {}); }
                 const setup = await window.getSetupState();
                 if (setup.done) { showLoginError('Invalid Credentials! Check username/password.'); return; }
                 legacyHandleLogin(e);   // during the change-over only
             } finally {
-                if (btn) btn.disabled = false;
+                if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
             }
         };
 
@@ -10708,11 +10767,32 @@
             });
             if (fbUser) {
                 // Show the last copy at once, then the live one.
+                let shown = false;
                 try {
                     const c = localStorage.getItem('kkhm_erp_cached_database');
                     if (c) { db = JSON.parse(c); normalizeDB(); initBranding(); }
-                } catch (e) {}
-                const ok = await window.startAuthSession(fbUser, true);
+                    // A parent cannot change anything, so their page can open from the saved copy
+                    // straight away. (Staff wait for the live copy, so an early edit is never lost.)
+                    const saved = JSON.parse(localStorage.getItem('kkhm_auth_role') || 'null');
+                    if (c && saved && saved.uid === fbUser.uid && saved.role === 'parent') {
+                        window.authRole = saved;
+                        window.authUid = fbUser.uid;
+                        window.parentView = true;
+                        const cu = buildCurrentUser(saved);
+                        if (cu) {
+                            window.currentUser = cu;
+                            const seen = localStorage.getItem('kkhm_notice_seen_' + cu.data.admNo);
+                            if (seen) cu.data.lastReadNoticeId = seen;
+                            const ls = document.getElementById('loginScreen');
+                            if (ls) ls.classList.add('hidden', 'opacity-0', 'pointer-events-none');
+                            document.getElementById('appContainer')?.classList.remove('hidden');
+                            window.setupNavigation();
+                            window.renderApp();
+                            shown = true;
+                        }
+                    }
+                } catch (e) { console.warn('KKHM ERP: saved copy not shown', e); }
+                const ok = await window.startAuthSession(fbUser, true, { refresh: shown });
                 normalizeDB();
                 initBranding();
                 if (window.initPWA) window.initPWA();
