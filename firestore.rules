@@ -12,9 +12,19 @@ service cloud.firestore {
     function isAdmin() { return hasRole() && roleDoc().data.role == 'admin'; }
     function isParent() { return hasRole() && roleDoc().data.role == 'parent'; }
 
-    // The whole college database: anyone with an active login may read it; only staff may change it.
+    // The whole college database: staff only. Parents read their parent_views (below) instead.
     match /erp_system/database {
-      allow read: if hasRole();
+      allow read, write: if isStaff();
+    }
+
+    // What a parent may see, published by staff devices after each save:
+    // common (notices, teachers, duty, achievements wall), media (logo, QR) and s_<admission no>
+    // (one child's own record, fines and exam results). A parent can open only their own child's s_ document.
+    match /parent_views/{id} {
+      allow get: if isStaff()
+        || (hasRole() && (id == 'common' || id == 'media'))
+        || (isParent() && id == 's_' + string(roleDoc().data.admNo));
+      allow list: if false;
       allow write: if isStaff();
     }
 

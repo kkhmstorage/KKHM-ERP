@@ -9875,8 +9875,161 @@
             if (ls) ls.classList.remove('hidden', 'opacity-0', 'pointer-events-none');
         }
 
+        // ---------- Parent views ----------
+        // A parent may not read the college database. Staff devices publish, after each save:
+        //   parent_views/common  - notices, teachers (no passwords), duty list, achievements wall, public settings
+        //   parent_views/media   - logo, background, payment QR image
+        //   parent_views/s_<adm> - one child's own record, fines and class exams (own marks + rank only)
+        // and the rules let each parent read only common, media and their own s_<adm>.
+        const PV = 'parent_views';
+        const PV_MEDIA = ['logo', 'bg', 'qrCodeUrl'];
+        const PV_HIDDEN_SETTINGS = ['staffAccounts'];
+        const PV_TEACHER_KEYS = ['id', 'name', 'phone', 'details', 'photo', 'subjects', 'teacherCode', 'shortName'];
+        window.parentView = false;
+
+        function pvClean(o) { return JSON.parse(JSON.stringify(o === undefined ? null : o)); }
+        function pvHash(str) {
+            let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+            for (let i = 0; i < str.length; i++) {
+                const c = str.charCodeAt(i);
+                h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677);
+            }
+            h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+            h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+            return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36) + ':' + str.length;
+        }
+        function pvStudentId(adm) {
+            const a = String(adm || '').trim();
+            return /^[A-Za-z0-9._-]+$/.test(a) ? 's_' + a : null;
+        }
+
+        window.buildParentViews = function() {
+            const settings = {}, media = {};
+            Object.keys(db.settings || {}).forEach(k => {
+                if (PV_HIDDEN_SETTINGS.includes(k)) return;
+                if (PV_MEDIA.includes(k)) media[k] = db.settings[k]; else settings[k] = db.settings[k];
+            });
+            settings.secureLogin = true;
+            const teachers = (db.teachers || []).map(t => {
+                const o = {};
+                PV_TEACHER_KEYS.forEach(k => { if (t[k] !== undefined) o[k] = t[k]; });
+                return o;
+            });
+            const wall = (db.students || []).filter(s => (s.achievements || []).length)
+                .map(s => ({ admNo: s.admNo, name: s.name, class: s.class, status: s.status || 'active', achievements: s.achievements }));
+            const out = {
+                common: { settings, teachers, notices: db.notices || [], dutySchedule: db.dutySchedule || {}, wall },
+                media
+            };
+            (db.students || []).forEach(s => {
+                const id = pvStudentId(s.admNo);
+                if (!id) return;
+                const { password, ...student } = s;
+                const adm = String(s.admNo).trim();
+                const fines = (db.fines || []).filter(f => String(f.admNo).trim() === adm);
+                const exams = (db.exams || []).filter(e => e.class === s.class).map(e => {
+                    const x = { id: e.id, name: e.name, class: e.class, isPublished: !!e.isPublished, subjects: [], marks: {} };
+                    if (e.isPublished) {
+                        x.subjects = e.subjects || [];
+                        if (e.marks && e.marks[s.admNo] !== undefined) x.marks[s.admNo] = e.marks[s.admNo];
+                        x.rank = String(window.getStudentRank(e.id, s.admNo));
+                    }
+                    return x;
+                });
+                out[id] = { admNo: adm, student, fines, exams };
+            });
+            return out;
+        };
+
+        let pvBusy = false, pvAgain = false, pvTimer = null;
+        window.publishParentViews = async function() {
+            if (!window.authRole || !STAFF_ROLES.includes(window.authRole.role) || !window.cloudSynced) return;
+            if (pvBusy) { pvAgain = true; return; }
+            pvBusy = true;
+            try {
+                const views = window.buildParentViews();
+                // The index holds what the server has now, so every staff device compares with the same thing.
+                const idxSnap = await getDoc(doc(firestore, PV, '-index'));
+                const old = (idxSnap.exists() && idxSnap.data().hashes) || {};
+                const hashes = {};
+                let wrote = 0;
+                for (const id of Object.keys(views)) {
+                    const data = pvClean(views[id]);
+                    const h = pvHash(JSON.stringify(data));
+                    hashes[id] = h;
+                    if (old[id] === h) continue;
+                    await setDoc(doc(firestore, PV, id), data);
+                    wrote++;
+                }
+                for (const id of Object.keys(old)) {
+                    if (!views[id]) { await deleteDoc(doc(firestore, PV, id)).catch(() => {}); wrote++; }
+                }
+                if (wrote) await setDoc(doc(firestore, PV, '-index'), { hashes, at: new Date().toISOString() });
+                window.parentViewsStatus = { ok: true, wrote, at: new Date() };
+            } catch (e) {
+                console.warn('KKHM ERP: could not publish parent views', e);
+                window.parentViewsStatus = { ok: false, error: String(e && e.message || e), at: new Date() };
+            } finally {
+                pvBusy = false;
+                if (pvAgain) { pvAgain = false; window.scheduleParentViews(); }
+            }
+        };
+        window.scheduleParentViews = function(ms) {
+            clearTimeout(pvTimer);
+            pvTimer = setTimeout(() => window.publishParentViews(), ms === undefined ? 4000 : ms);
+        };
+
+        // A parent's own small copy of the database, built from the three documents above.
+        async function loadParentView(role) {
+            const id = pvStudentId(role.admNo || role.refId);
+            if (!id) return false;
+            const [c, m, s] = await Promise.all([
+                getDoc(doc(firestore, PV, 'common')),
+                getDoc(doc(firestore, PV, 'media')).catch(() => null),
+                getDoc(doc(firestore, PV, id))
+            ]);
+            if (!c.exists() || !s.exists()) return false;
+            const common = c.data(), mine = s.data(), media = (m && m.exists()) ? m.data() : {};
+            const own = mine.student;
+            if (!own) return false;
+            const others = (common.wall || []).filter(w => String(w.admNo).trim() !== String(own.admNo).trim());
+            db = {
+                settings: { ...(common.settings || {}), ...media },
+                teachers: common.teachers || [],
+                notices: common.notices || [],
+                dutySchedule: common.dutySchedule || {},
+                students: [own, ...others],
+                fines: mine.fines || [],
+                exams: mine.exams || [],
+                diary: [],
+                feeOffice: {}
+            };
+            window.parentView = true;
+            normalizeDB();
+            initBranding();
+            try { localStorage.setItem('kkhm_erp_cached_database', JSON.stringify(db)); } catch (e) {}
+            return true;
+        }
+
+        // In a parent's copy the class rank is worked out by the office (other students' marks are not there).
+        const coreGetStudentRank = window.getStudentRank;
+        window.getStudentRank = function(exId, admNo) {
+            if (!window.parentView) return coreGetStudentRank(exId, admNo);
+            const ex = (db.exams || []).find(e => e.id === exId);
+            return ex && ex.rank !== undefined ? ex.rank : '-';
+        };
+
         // Load the database as the signed-in person (the rules check who is asking).
         async function loadCloudAsUser() {
+            window.parentView = false;
+            if (window.authRole && window.authRole.role === 'parent') {
+                try {
+                    if (await loadParentView(window.authRole)) { window.cloudSynced = true; return true; }
+                } catch (e) {
+                    console.warn('KKHM ERP: could not load parent view', e);
+                }
+                // Not published yet: fall back to the full copy (only works while the rules still allow it).
+            }
             try {
                 const snap = await getDoc(dbRef);
                 if (snap.exists()) {
@@ -9957,6 +10110,7 @@
 
             if (cu.role === 'parent') window.loadMyRequests();
             if (cu.role === 'admin') window.processParentRequests();
+            if (STAFF_ROLES.includes(role.role)) window.scheduleParentViews(1500);
             if (role.mustChange) window.openForcePasswordChange();
             return true;
         };
@@ -10030,7 +10184,9 @@
                 } catch (e) {}
                 return;
             }
-            return coreSaveDB();
+            const r = coreSaveDB();
+            if (window.authRole && STAFF_ROLES.includes(window.authRole.role) && window.cloudSynced) window.scheduleParentViews();
+            return r;
         };
 
         // ---------- Parent requests ----------
