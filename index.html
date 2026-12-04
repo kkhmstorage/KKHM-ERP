@@ -2628,6 +2628,7 @@
                     { id: 'dir', icon: 'fa-address-book', label: 'Directory' }, 
                     { id: 'teachers', icon: 'fa-chalkboard-teacher', label: 'Teachers' }, 
                     { id: 'fee', icon: 'fa-wallet', label: 'Finance & Fees' }, 
+                    { id: 'feeoffice', icon: 'fa-cash-register', label: 'Fee Office' }, 
                     { id: 'fines', icon: 'fa-gavel', label: 'Disciplinary Fines' }, 
                     { id: 'exams', icon: 'fa-file-alt', label: 'Examinations' }, 
                     { id: 'achieve', icon: 'fa-trophy', label: 'Achievements' }, 
@@ -2738,6 +2739,7 @@
             else if (window.currentTab === 'dir') html = window.renderDirectory(); 
             else if (window.currentTab === 'teachers') html = window.renderAdminTeachers(); 
             else if (window.currentTab === 'fee') html = window.renderAdminFee(); 
+            else if (window.currentTab === 'feeoffice') html = window.renderFeeOffice(); 
             else if (window.currentTab === 'fines') html = window.renderAdminFines(); 
             else if (window.currentTab === 'exams') html = window.renderExams(); 
             else if (window.currentTab === 'achieve') html = window.renderGlobalAchievements(); 
@@ -9156,6 +9158,476 @@
                 console.error("Export error:", e);
                 window.showToast("Failed to export credentials Excel", "error");
             }
+        };
+
+        // ==========================================
+        // FEE OFFICE (admin only): daily collection desk, receipts, cancel, handover to main office.
+        // Additive only. A payment is appended to the student's own feeHistory (the list the
+        // parent "Fees" tab and the student profile already show), and a monthly-fee payment adds
+        // to totalPaid exactly like the existing "Record payment" form, so the due updates the same way.
+        // Its own records live in a new key, db.feeOffice; no existing field is renamed or removed.
+        // ==========================================
+        window.FO_HEADS = {
+            fee:     { label: 'Monthly fee',      amount: null },
+            arrears: { label: 'Previous arrears', amount: null },
+            meelad:  { label: 'Meelad fee',       amount: 100 },
+            exam:    { label: 'Exam fee',         amount: 800 },
+            uniform: { label: 'Uniform',          amount: 2300 },
+            other:   { label: 'Other',            amount: null }
+        };
+        window.FO_MODES = ['Cash', 'GPay', 'UPI', 'Bank'];
+        window.foState = window.foState || { sub: 'collect', q: '', adm: null, head: 'fee', recDay: 'today', openHo: null };
+
+        window.foIsAdmin = function() {
+            return !!(window.currentUser && window.currentUser.role === 'admin');
+        };
+
+        window.foStore = function() {
+            if (!db.feeOffice) db.feeOffice = { seq: 0, handovers: [], cancelled: [] };
+            if (!db.feeOffice.handovers) db.feeOffice.handovers = [];
+            if (!db.feeOffice.cancelled) db.feeOffice.cancelled = [];
+            if (!db.feeOffice.seq) db.feeOffice.seq = 0;
+            return db.feeOffice;
+        };
+
+        // Local date (the office's day), not UTC.
+        window.foToday = function() {
+            const d = new Date();
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        };
+
+        window.foFindStudent = function(adm) {
+            return (db.students || []).find(s => String(s.admNo).trim() === String(adm).trim());
+        };
+
+        // Every receipt made in this tab that is still in a student's history.
+        window.foAllReceipts = function() {
+            const out = [];
+            (db.students || []).forEach(s => {
+                (s.feeHistory || []).forEach(f => {
+                    if (f && f.src === 'fo') out.push({ f, s });
+                });
+            });
+            return out.sort((a, b) => String(b.f.receiptNo).localeCompare(String(a.f.receiptNo), undefined, { numeric: true }));
+        };
+
+        window.foMoney = function(n) {
+            return '₹' + (Number(n) || 0).toLocaleString('en-IN');
+        };
+
+        window.foNextMonth = function(std) {
+            const fin = window.getStudentFinancials(std);
+            return fin.lastPaidMonth ? window.addMonthsToMonthStr(fin.lastPaidMonth, 1) : fin.startMonth;
+        };
+
+        window.foSwitch = function(sub) {
+            window.foState.sub = sub;
+            window.renderApp();
+        };
+
+        // ---------- Screen ----------
+        window.renderFeeOffice = function() {
+            if (!window.foIsAdmin()) {
+                return `<div class="bg-white rounded-2xl border p-10 text-center text-slate-500 font-bold"><i class="fas fa-lock mr-2"></i>Only the administrator can open Fee Office.</div>`;
+            }
+            const st = window.foState;
+            const pending = window.foAllReceipts().filter(r => !r.f.ho);
+            const pendingTotal = pending.reduce((t, r) => t + (r.f.amount || 0), 0);
+            const today = window.foToday();
+            const todayRows = window.foAllReceipts().filter(r => r.f.date === today);
+            const todayTotal = todayRows.reduce((t, r) => t + (r.f.amount || 0), 0);
+
+            const tab = (id, icon, label) => `<button onclick="window.foSwitch('${id}')" class="px-4 py-2.5 font-black text-xs md:text-sm rounded-xl transition flex items-center gap-2 cursor-pointer ${st.sub === id ? 'bg-[#064e3b] text-white shadow' : 'text-slate-600 hover:bg-slate-100'}"><i class="fas ${icon}"></i>${label}</button>`;
+
+            let body = '';
+            if (st.sub === 'receipts') body = window.foRenderReceipts();
+            else if (st.sub === 'handover') body = window.foRenderHandover();
+            else body = window.foRenderCollect();
+
+            return `
+                <div class="max-w-6xl mx-auto space-y-5">
+                    <div class="flex flex-col md:flex-row md:items-end justify-between gap-3">
+                        <div>
+                            <h2 class="text-2xl font-black text-slate-800 flex items-center gap-2"><i class="fas fa-cash-register text-emerald-600"></i>Fee Office</h2>
+                            <p class="text-sm text-slate-500">Collect fees, give receipts and hand the money over to the main office. Every payment shows in the student's own account.</p>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3 text-center">
+                            <div class="bg-white border rounded-xl px-4 py-2 shadow-sm"><p class="text-[10px] font-bold text-slate-400 uppercase">Collected today</p><p class="text-lg font-black text-emerald-700">${window.foMoney(todayTotal)}</p><p class="text-[10px] text-slate-400">${todayRows.length} receipts</p></div>
+                            <div class="bg-white border rounded-xl px-4 py-2 shadow-sm ${pendingTotal > 0 ? 'border-amber-300 bg-amber-50' : ''}"><p class="text-[10px] font-bold text-slate-400 uppercase">Not yet handed over</p><p class="text-lg font-black ${pendingTotal > 0 ? 'text-amber-700' : 'text-slate-700'}">${window.foMoney(pendingTotal)}</p><p class="text-[10px] text-slate-400">${pending.length} receipts</p></div>
+                        </div>
+                    </div>
+                    <div class="bg-white border rounded-2xl p-1.5 flex gap-1 w-fit shadow-sm">
+                        ${tab('collect', 'fa-hand-holding-usd', 'Collect')}
+                        ${tab('receipts', 'fa-receipt', 'Receipts')}
+                        ${tab('handover', 'fa-people-arrows', 'Hand over')}
+                    </div>
+                    ${body}
+                </div>`;
+        };
+
+        // ---------- Collect ----------
+        window.foSearchList = function(q) {
+            q = String(q || '').trim().toLowerCase();
+            if (!q) return [];
+            return (db.students || [])
+                .filter(s => s.status !== 'discontinued' && s.status !== 'alumni')
+                .filter(s => String(s.name || '').toLowerCase().includes(q) || String(s.admNo || '').toLowerCase().includes(q))
+                .slice(0, 8);
+        };
+
+        window.foSearchHTML = function(q) {
+            const list = window.foSearchList(q);
+            if (!String(q || '').trim()) return '';
+            if (!list.length) return `<p class="text-sm text-slate-400 p-3">No student found.</p>`;
+            return list.map(s => {
+                const fin = window.getStudentFinancials(s);
+                return `<button type="button" data-adm="${window.escHTML(s.admNo)}" onclick="window.foPick(this.dataset.adm)" class="w-full text-left flex justify-between items-center px-3 py-2.5 rounded-xl hover:bg-emerald-50 border border-transparent hover:border-emerald-200 transition cursor-pointer">
+                    <span><b class="text-slate-800">${window.escHTML(s.name)}</b> <span class="text-xs text-slate-400 font-mono">${window.escHTML(s.admNo)}</span><br><span class="text-xs text-indigo-600 font-bold">${window.escHTML(s.class)}</span></span>
+                    <span class="text-xs font-bold ${fin.currentDue > 0 ? 'text-rose-600' : 'text-emerald-600'}">${fin.currentDue > 0 ? 'Due ' + window.foMoney(fin.currentDue) : 'No due'}</span>
+                </button>`;
+            }).join('');
+        };
+
+        window.foOnSearch = function(v) {
+            window.foState.q = v;
+            const box = document.getElementById('foResults');
+            if (box) box.innerHTML = window.foSearchHTML(v);
+        };
+
+        window.foPick = function(adm) {
+            window.foState.adm = adm;
+            window.foState.q = '';
+            window.foState.head = 'fee';
+            window.renderApp();
+        };
+
+        window.foClear = function() {
+            window.foState.adm = null;
+            window.renderApp();
+            setTimeout(() => { const el = document.getElementById('foSearch'); if (el) el.focus(); }, 0);
+        };
+
+        window.foOnHead = function(head) {
+            window.foState.head = head;
+            const std = window.foFindStudent(window.foState.adm);
+            const amt = document.getElementById('foAmount');
+            const monthRow = document.getElementById('foMonthRow');
+            const noteRow = document.getElementById('foNoteRow');
+            if (monthRow) monthRow.classList.toggle('hidden', head !== 'fee');
+            if (noteRow) noteRow.classList.toggle('hidden', head !== 'other');
+            if (amt && std) {
+                if (head === 'fee') amt.value = std.monthlyFee || '';
+                else if (head === 'arrears') amt.value = Math.max(0, parseInt(std.previousArrears) || 0) || '';
+                else amt.value = window.FO_HEADS[head].amount || '';
+            }
+        };
+
+        window.foRenderCollect = function() {
+            const st = window.foState;
+            const std = st.adm ? window.foFindStudent(st.adm) : null;
+            if (!std) {
+                return `
+                    <div class="bg-white border rounded-2xl p-5 shadow-sm max-w-2xl">
+                        <label class="text-xs font-bold text-slate-500 uppercase">Find student</label>
+                        <div class="relative mt-1.5">
+                            <i class="fas fa-search absolute left-3.5 top-3.5 text-slate-400"></i>
+                            <input id="foSearch" type="text" autocomplete="off" value="${window.escHTML(st.q)}" oninput="window.foOnSearch(this.value)" placeholder="Type a name or admission number" class="w-full border border-slate-300 rounded-xl pl-10 pr-3 py-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <div id="foResults" class="mt-2 space-y-1">${window.foSearchHTML(st.q)}</div>
+                    </div>`;
+            }
+            const fin = window.getStudentFinancials(std);
+            const arrears = Math.max(0, parseInt(std.previousArrears) || 0);
+            const heads = Object.keys(window.FO_HEADS).filter(h => h !== 'arrears' || arrears > 0);
+            const head = heads.includes(st.head) ? st.head : 'fee';
+            const defAmt = head === 'fee' ? (std.monthlyFee || '') : (head === 'arrears' ? arrears : (window.FO_HEADS[head].amount || ''));
+            const recent = (std.feeHistory || []).slice(-3).reverse();
+
+            return `
+                <div class="grid grid-cols-1 lg:grid-cols-5 gap-5">
+                    <div class="lg:col-span-2 bg-white border rounded-2xl p-5 shadow-sm space-y-3">
+                        <div class="flex justify-between items-start">
+                            <div>
+                                <p class="text-lg font-black text-slate-800">${window.escHTML(std.name)}</p>
+                                <p class="text-xs text-slate-500"><span class="font-mono">${window.escHTML(std.admNo)}</span> • <b class="text-indigo-600">${window.escHTML(std.class)}</b></p>
+                            </div>
+                            <button onclick="window.foClear()" class="text-xs font-bold text-slate-500 hover:text-slate-800 border rounded-lg px-2.5 py-1.5 cursor-pointer"><i class="fas fa-exchange-alt mr-1"></i>Change</button>
+                        </div>
+                        <div class="rounded-xl p-4 text-center ${fin.currentDue > 0 ? 'bg-rose-50 border border-rose-200' : 'bg-emerald-50 border border-emerald-200'}">
+                            <p class="text-[10px] font-bold text-slate-500 uppercase">Current due</p>
+                            <p class="text-3xl font-black ${fin.currentDue > 0 ? 'text-rose-600' : 'text-emerald-700'}">${window.foMoney(fin.currentDue)}</p>
+                            ${arrears > 0 ? `<p class="text-[11px] text-rose-700 font-bold mt-1">includes previous arrears ${window.foMoney(arrears)}</p>` : ''}
+                        </div>
+                        <ul class="text-xs text-slate-600 space-y-1.5">
+                            <li class="flex justify-between"><span>Monthly fee</span><b>${window.foMoney(std.monthlyFee)}</b></li>
+                            <li class="flex justify-between"><span>Paid this year</span><b>${window.foMoney(std.totalPaid)}</b></li>
+                            <li class="flex justify-between"><span>Last paid month</span><b>${fin.formattedLastPaidMonth || 'Not paid yet'}</b></li>
+                        </ul>
+                        ${recent.length ? `<div class="border-t pt-3"><p class="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Last payments</p>${recent.map(f => `<p class="text-xs flex justify-between py-0.5"><span class="truncate pr-2">${window.escHTML(f.month)} <span class="text-slate-400">(${window.escHTML(f.date)})</span></span><b class="text-emerald-700">${window.foMoney(f.amount)}</b></p>`).join('')}</div>` : ''}
+                    </div>
+                    <form onsubmit="window.foSave(event)" class="lg:col-span-3 bg-white border rounded-2xl p-5 shadow-sm space-y-4">
+                        <div>
+                            <label class="text-xs font-bold text-slate-500 uppercase">For</label>
+                            <div class="flex flex-wrap gap-2 mt-1.5">
+                                ${heads.map(h => `<label class="cursor-pointer"><input type="radio" name="foHead" value="${h}" class="peer hidden" ${h === head ? 'checked' : ''} onchange="window.foOnHead(this.value)"><span class="block px-3.5 py-2 rounded-xl border text-sm font-bold text-slate-600 peer-checked:bg-emerald-600 peer-checked:text-white peer-checked:border-emerald-600 transition">${window.FO_HEADS[h].label}</span></label>`).join('')}
+                            </div>
+                        </div>
+                        <div id="foMonthRow" class="${head === 'fee' ? '' : 'hidden'}">
+                            <label class="text-xs font-bold text-slate-500 uppercase">Month</label>
+                            <input id="foMonth" type="month" value="${window.foNextMonth(std)}" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <div id="foNoteRow" class="${head === 'other' ? '' : 'hidden'}">
+                            <label class="text-xs font-bold text-slate-500 uppercase">What is it for?</label>
+                            <input id="foNote" type="text" maxlength="40" placeholder="e.g. ID card" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div>
+                                <label class="text-xs font-bold text-slate-500 uppercase">Amount (₹)</label>
+                                <input id="foAmount" type="number" min="1" step="1" required value="${defAmt}" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-lg font-black outline-none focus:ring-2 focus:ring-emerald-500">
+                            </div>
+                            <div>
+                                <label class="text-xs font-bold text-slate-500 uppercase">Paid by</label>
+                                <select id="foMode" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-sm font-bold bg-white outline-none focus:ring-2 focus:ring-emerald-500">${window.FO_MODES.map(m => `<option>${m}</option>`).join('')}</select>
+                            </div>
+                        </div>
+                        <div>
+                            <label class="text-xs font-bold text-slate-500 uppercase">Transaction ref. <span class="normal-case font-normal text-slate-400">(for GPay / UPI / bank, optional)</span></label>
+                            <input id="foRef" type="text" maxlength="30" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-sm font-mono outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <button id="foSaveBtn" type="submit" class="w-full bg-[#064e3b] hover:bg-emerald-900 text-white font-black py-3.5 rounded-xl shadow-md transition cursor-pointer"><i class="fas fa-check mr-2"></i>Save and give receipt</button>
+                    </form>
+                </div>`;
+        };
+
+        window.foSave = function(e) {
+            e.preventDefault();
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) {
+                window.showToast("Cloud data not loaded yet. Check the internet and reload before collecting fees.", "error");
+                return;
+            }
+            const std = window.foFindStudent(window.foState.adm);
+            if (!std) return;
+            const headEl = document.querySelector('input[name="foHead"]:checked');
+            const head = headEl ? headEl.value : 'fee';
+            const amt = parseInt(document.getElementById('foAmount').value, 10);
+            const mode = document.getElementById('foMode').value;
+            const ref = (document.getElementById('foRef').value || '').trim();
+            if (!amt || amt <= 0) { window.showToast("Enter the amount.", "error"); return; }
+
+            const year = window.getCurrentAcademicYear();
+            let monthText = '';
+            let category = 'other';
+            if (head === 'fee') {
+                const mv = document.getElementById('foMonth').value;
+                if (!/^\d{4}-\d{2}$/.test(mv)) { window.showToast("Choose the month.", "error"); return; }
+                monthText = new Date(mv + '-01T00:00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' });
+                category = 'current';
+            } else if (head === 'arrears') {
+                monthText = 'Previous Arrears Clearance';
+                category = 'arrears';
+            } else if (head === 'other') {
+                const note = (document.getElementById('foNote').value || '').trim();
+                if (!note) { window.showToast("Write what the payment is for.", "error"); return; }
+                monthText = note + ' (' + year + ')';
+            } else {
+                monthText = window.FO_HEADS[head].label + ' (' + year + ')';
+            }
+
+            const store = window.foStore();
+            store.seq += 1;
+            const receiptNo = 'FO-' + String(store.seq).padStart(4, '0');
+            const now = new Date();
+            const entry = {
+                receiptNo,
+                date: window.foToday(),
+                dateTime: now.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+                amount: amt,
+                month: monthText,
+                academicYear: year,
+                paymentCategory: category,
+                addedBy: window.currentUser ? window.currentUser.name : 'Admin',
+                src: 'fo',
+                head,
+                mode
+            };
+            if (ref) entry.ref = ref;
+
+            if (head === 'fee') {
+                std.totalPaid = (std.totalPaid || 0) + amt;
+            } else if (head === 'arrears') {
+                const before = Math.max(0, parseInt(std.previousArrears) || 0);
+                std.previousArrears = Math.max(0, before - amt);
+                entry.arrCut = before - std.previousArrears;   // how much was taken off, so a cancel can put back exactly that
+            }
+            if (!std.feeHistory) std.feeHistory = [];
+            std.feeHistory.push(entry);
+
+            window.saveDB();
+            window.showToast(`${window.foMoney(amt)} saved. Receipt ${receiptNo}.`);
+            const fin = window.getStudentFinancials(std);
+            window.displayReceiptModal({
+                receiptNo, date: entry.dateTime, name: std.name, admNo: std.admNo, class: std.class,
+                month: monthText, amount: amt, balance: fin.currentDue, phone: std.phone || '', academicYear: year
+            });
+            window.renderApp();
+        };
+
+        // ---------- Receipts ----------
+        window.foSetDay = function(v) {
+            window.foState.recDay = v;
+            window.renderApp();
+        };
+
+        window.foRenderReceipts = function() {
+            const st = window.foState;
+            const today = window.foToday();
+            let rows = window.foAllReceipts();
+            if (st.recDay === 'today') rows = rows.filter(r => r.f.date === today);
+            else if (st.recDay === 'pending') rows = rows.filter(r => !r.f.ho);
+            const total = rows.reduce((t, r) => t + (r.f.amount || 0), 0);
+            const byMode = {};
+            rows.forEach(r => { byMode[r.f.mode || 'Cash'] = (byMode[r.f.mode || 'Cash'] || 0) + (r.f.amount || 0); });
+            const cancelled = window.foStore().cancelled.slice().reverse();
+            const filterBtn = (id, label) => `<button onclick="window.foSetDay('${id}')" class="px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${st.recDay === id ? 'bg-slate-800 text-white' : 'bg-white border text-slate-600 hover:bg-slate-50'}">${label}</button>`;
+
+            return `
+                <div class="bg-white border rounded-2xl shadow-sm overflow-hidden">
+                    <div class="p-4 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div class="flex gap-2">${filterBtn('today', 'Today')}${filterBtn('pending', 'Not handed over')}${filterBtn('all', 'All')}</div>
+                        <div class="text-sm text-slate-600"><b class="text-slate-800">${rows.length}</b> receipts • <b class="text-emerald-700">${window.foMoney(total)}</b>${Object.keys(byMode).length ? ' <span class="text-xs text-slate-400">(' + Object.entries(byMode).map(([m, v]) => m + ' ' + window.foMoney(v)).join(', ') + ')</span>' : ''}</div>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead class="bg-slate-50 text-[11px] uppercase text-slate-500"><tr><th class="p-3">Receipt</th><th class="p-3">Date</th><th class="p-3">Student</th><th class="p-3">For</th><th class="p-3">Mode</th><th class="p-3 text-right">Amount</th><th class="p-3">Status</th><th class="p-3"></th></tr></thead>
+                            <tbody class="divide-y divide-slate-100">
+                                ${rows.map(({ f, s }) => `
+                                    <tr class="hover:bg-slate-50">
+                                        <td class="p-3 font-mono text-xs font-bold">${window.escHTML(f.receiptNo)}</td>
+                                        <td class="p-3 text-xs text-slate-500">${window.escHTML(f.date)}</td>
+                                        <td class="p-3"><b>${window.escHTML(s.name)}</b><br><span class="text-[11px] text-slate-400">${window.escHTML(s.admNo)} • ${window.escHTML(s.class)}</span></td>
+                                        <td class="p-3 text-xs">${window.escHTML(f.month)}</td>
+                                        <td class="p-3 text-xs">${window.escHTML(f.mode || 'Cash')}${f.ref ? '<br><span class="font-mono text-slate-400">' + window.escHTML(f.ref) + '</span>' : ''}</td>
+                                        <td class="p-3 text-right font-black text-emerald-700">${window.foMoney(f.amount)}</td>
+                                        <td class="p-3 text-xs">${f.ho ? '<span class="bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full">Handed over ' + window.escHTML(f.ho) + '</span>' : '<span class="bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">With office</span>'}</td>
+                                        <td class="p-3 whitespace-nowrap text-right">
+                                            <button data-adm="${window.escHTML(s.admNo)}" data-no="${window.escHTML(f.receiptNo)}" onclick="window.viewFeeReceipt(this.dataset.adm, this.dataset.no)" class="text-xs font-bold text-indigo-600 hover:underline cursor-pointer mr-2">View</button>
+                                            ${f.ho ? '' : `<button data-adm="${window.escHTML(s.admNo)}" data-no="${window.escHTML(f.receiptNo)}" onclick="window.foCancel(this.dataset.adm, this.dataset.no)" class="text-xs font-bold text-rose-600 hover:underline cursor-pointer">Cancel</button>`}
+                                        </td>
+                                    </tr>`).join('') || `<tr><td colspan="8" class="p-8 text-center text-slate-400">No receipts here.</td></tr>`}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                ${cancelled.length ? `
+                <details class="bg-white border rounded-2xl shadow-sm">
+                    <summary class="p-4 cursor-pointer text-sm font-bold text-slate-600">Cancelled receipts (${cancelled.length})</summary>
+                    <div class="px-4 pb-4 space-y-1.5">${cancelled.map(c => `<p class="text-xs flex flex-wrap justify-between gap-2 border-t pt-1.5"><span><b class="font-mono">${window.escHTML(c.receiptNo)}</b> • ${window.escHTML(c.name)} • ${window.escHTML(c.month)} • <s>${window.foMoney(c.amount)}</s></span><span class="text-slate-500">${window.escHTML(c.reason)} — ${window.escHTML(c.cancelledBy)}, ${window.escHTML(c.cancelledOn)}</span></p>`).join('')}</div>
+                </details>` : ''}`;
+        };
+
+        // A receipt still with the office can be cancelled. It leaves the student's history
+        // (so the parent no longer sees it), the amount is taken back off the due, and a copy is
+        // kept in db.feeOffice.cancelled with the reason.
+        window.foCancel = function(adm, receiptNo) {
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) { window.showToast("Cloud data not loaded yet. Reload and try again.", "error"); return; }
+            const std = window.foFindStudent(adm);
+            if (!std || !std.feeHistory) return;
+            const idx = std.feeHistory.findIndex(f => f && f.src === 'fo' && f.receiptNo === receiptNo);
+            if (idx < 0) return;
+            const f = std.feeHistory[idx];
+            if (f.ho) { window.showToast("Already handed over to the main office; it cannot be cancelled.", "error"); return; }
+            const reason = (prompt(`Cancel receipt ${receiptNo} (${window.foMoney(f.amount)}, ${std.name})?\n\nWrite the reason:`) || '').trim();
+            if (!reason) return;
+
+            if (f.head === 'fee') std.totalPaid = Math.max(0, (std.totalPaid || 0) - (f.amount || 0));
+            else if (f.head === 'arrears') std.previousArrears = (parseInt(std.previousArrears) || 0) + (f.arrCut || 0);
+            std.feeHistory.splice(idx, 1);
+            window.foStore().cancelled.push({
+                ...f, admNo: std.admNo, name: std.name, reason,
+                cancelledBy: window.currentUser ? window.currentUser.name : 'Admin',
+                cancelledOn: window.foToday()
+            });
+            window.saveDB();
+            window.showToast(`Receipt ${receiptNo} cancelled.`);
+            window.renderApp();
+        };
+
+        // ---------- Hand over to main office ----------
+        window.foToggleHo = function(id) {
+            window.foState.openHo = window.foState.openHo === id ? null : id;
+            window.renderApp();
+        };
+
+        window.foRenderHandover = function() {
+            const pending = window.foAllReceipts().filter(r => !r.f.ho);
+            const total = pending.reduce((t, r) => t + (r.f.amount || 0), 0);
+            const cash = pending.filter(r => (r.f.mode || 'Cash') === 'Cash').reduce((t, r) => t + (r.f.amount || 0), 0);
+            const hos = window.foStore().handovers.slice().reverse();
+            const open = window.foState.openHo;
+            const lookup = {};
+            window.foAllReceipts().forEach(r => { lookup[r.f.receiptNo] = r; });
+
+            return `
+                <div class="grid grid-cols-1 lg:grid-cols-5 gap-5">
+                    <div class="lg:col-span-2 bg-white border rounded-2xl p-5 shadow-sm space-y-4 h-fit">
+                        <p class="text-xs font-bold text-slate-500 uppercase">With the office now</p>
+                        <p class="text-4xl font-black ${total > 0 ? 'text-amber-700' : 'text-slate-400'}">${window.foMoney(total)}</p>
+                        <p class="text-xs text-slate-500">${pending.length} receipts • Cash ${window.foMoney(cash)} • Online ${window.foMoney(total - cash)}</p>
+                        ${pending.length ? `
+                        <div>
+                            <label class="text-xs font-bold text-slate-500 uppercase">Received by (main office)</label>
+                            <input id="foHoTo" type="text" maxlength="40" placeholder="Name" class="mt-1.5 w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <button onclick="window.foDoHandover()" class="w-full bg-[#064e3b] hover:bg-emerald-900 text-white font-black py-3.5 rounded-xl shadow-md transition cursor-pointer"><i class="fas fa-people-arrows mr-2"></i>Mark all as handed over</button>
+                        ` : `<p class="text-sm text-emerald-700 font-bold"><i class="fas fa-check-circle mr-1"></i>Everything has been handed over.</p>`}
+                        <p class="text-[11px] text-slate-400">Only receipts made in Fee Office are counted here.</p>
+                    </div>
+                    <div class="lg:col-span-3 bg-white border rounded-2xl shadow-sm overflow-hidden">
+                        <div class="p-4 border-b font-black text-slate-800">Handovers</div>
+                        <div class="divide-y divide-slate-100">
+                            ${hos.map(h => `
+                                <div>
+                                    <button onclick="window.foToggleHo('${window.escHTML(h.id)}')" class="w-full text-left p-4 flex justify-between items-center hover:bg-slate-50 cursor-pointer">
+                                        <span><b class="font-mono">${window.escHTML(h.id)}</b> <span class="text-xs text-slate-500">• ${window.escHTML(h.dateTime)} • ${h.count} receipts • to ${window.escHTML(h.to)} • by ${window.escHTML(h.by)}</span></span>
+                                        <b class="text-emerald-700">${window.foMoney(h.total)}</b>
+                                    </button>
+                                    ${open === h.id ? `<div class="px-4 pb-4 text-xs space-y-1">${(h.receipts || []).map(no => { const r = lookup[no]; return `<p class="flex justify-between border-t pt-1"><span class="font-mono">${window.escHTML(no)}</span><span>${r ? window.escHTML(r.s.name) + ' • ' + window.escHTML(r.f.month) : ''}</span><b>${r ? window.foMoney(r.f.amount) : ''}</b></p>`; }).join('')}</div>` : ''}
+                                </div>`).join('') || `<p class="p-8 text-center text-slate-400 text-sm">No handovers yet.</p>`}
+                        </div>
+                    </div>
+                </div>`;
+        };
+
+        window.foDoHandover = function() {
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) { window.showToast("Cloud data not loaded yet. Reload and try again.", "error"); return; }
+            const to = (document.getElementById('foHoTo')?.value || '').trim();
+            if (!to) { window.showToast("Write who received the money.", "error"); return; }
+            const pending = window.foAllReceipts().filter(r => !r.f.ho);
+            if (!pending.length) return;
+            const total = pending.reduce((t, r) => t + (r.f.amount || 0), 0);
+            const cash = pending.filter(r => (r.f.mode || 'Cash') === 'Cash').reduce((t, r) => t + (r.f.amount || 0), 0);
+            if (!confirm(`Hand over ${pending.length} receipts, ${window.foMoney(total)} (cash ${window.foMoney(cash)}), to ${to}?\n\nAfter this, these receipts cannot be cancelled.`)) return;
+
+            const store = window.foStore();
+            const id = 'H' + (store.handovers.length + 1);
+            pending.forEach(r => { r.f.ho = id; });
+            store.handovers.push({
+                id,
+                date: window.foToday(),
+                dateTime: new Date().toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+                by: window.currentUser ? window.currentUser.name : 'Admin',
+                to,
+                count: pending.length,
+                total,
+                cash,
+                receipts: pending.map(r => r.f.receiptNo)
+            });
+            window.saveDB();
+            window.showToast(`Handover ${id} saved: ${window.foMoney(total)}.`);
+            window.renderApp();
         };
 
         // Start App
