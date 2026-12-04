@@ -10391,9 +10391,10 @@
                     <p class="text-xs text-slate-500">${optional ? '' : 'You logged in with the first password the college gave. Please choose your own now. '}At least 6 characters. / കുറഞ്ഞത് 6 അക്ഷരം.</p>
                     <input id="fpNew" type="password" minlength="6" required autocomplete="new-password" placeholder="New password" class="w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
                     <input id="fpNew2" type="password" minlength="6" required autocomplete="new-password" placeholder="Type it again" class="w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                    <p id="fpErr" class="hidden text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5"></p>
                     <div class="flex gap-2">
                         ${optional ? `<button type="button" onclick="document.getElementById('forcePassModal').remove()" class="flex-1 border rounded-xl py-3 font-bold text-slate-600 cursor-pointer">Cancel</button>` : ''}
-                        <button type="submit" class="flex-1 bg-[#064e3b] hover:bg-emerald-900 text-white rounded-xl py-3 font-black cursor-pointer">Save</button>
+                        <button id="fpSave" type="submit" class="flex-1 bg-[#064e3b] hover:bg-emerald-900 text-white rounded-xl py-3 font-black cursor-pointer disabled:opacity-60">Save</button>
                     </div>
                 </form>`;
         };
@@ -10402,10 +10403,19 @@
             e.preventDefault();
             const a = document.getElementById('fpNew').value;
             const b = document.getElementById('fpNew2').value;
-            if (a.length < 6) { window.showToast('At least 6 characters.', 'error'); return; }
-            if (a !== b) { window.showToast('The two passwords are not the same.', 'error'); return; }
+            // Messages go inside the box: a toast would be hidden behind it.
+            const errEl = document.getElementById('fpErr');
+            const btn = document.getElementById('fpSave');
+            const fail = msg => {
+                if (errEl) { errEl.innerText = msg; errEl.classList.remove('hidden'); } else window.showToast(msg, 'error');
+                if (btn) { btn.disabled = false; btn.innerText = 'Save'; }
+            };
+            if (errEl) errEl.classList.add('hidden');
+            if (a.length < 6) return fail('At least 6 characters. / കുറഞ്ഞത് 6 അക്ഷരം വേണം.');
+            if (a !== b) return fail('The two passwords are not the same. / രണ്ട് പാസ്‌വേഡും ഒന്നല്ല.');
             const defaults = [window.defaultPasswordFor && window.authRole ? window.defaultPasswordFor(window.authRole) : ''];
-            if (defaults.includes(a)) { window.showToast('Choose a password different from the one the college gave.', 'error'); return; }
+            if (defaults.includes(a)) return fail('This is the first password the college gave. Please choose a new one. / കോളേജ് നൽകിയ ആദ്യ പാസ്‌വേഡ് തന്നെ വീണ്ടും പറ്റില്ല, പുതിയ ഒന്ന് നൽകുക.');
+            if (btn) { btn.disabled = true; btn.innerText = 'Saving… / സേവ് ചെയ്യുന്നു…'; }
             try {
                 await updatePassword(auth.currentUser, a);
                 if (window.authRole && window.authRole.mustChange) {
@@ -10417,9 +10427,11 @@
                 window.showToast('Password changed.');
             } catch (ex) {
                 if (ex && ex.code === 'auth/requires-recent-login') {
-                    window.showToast('For safety, please log out, log in again, and then change the password.', 'error');
+                    fail('For safety, please log out, log in again, and then change the password. / ലോഗൗട്ട് ചെയ്ത് വീണ്ടും ലോഗിൻ ചെയ്ത ശേഷം മാറ്റുക.');
+                } else if (ex && ex.code === 'auth/weak-password') {
+                    fail('This password is too weak. Please choose another. / ഈ പാസ്‌വേഡ് ദുർബലമാണ്, മറ്റൊന്ന് നൽകുക.');
                 } else {
-                    window.showToast('Could not change the password. Try again.', 'error');
+                    fail('Could not change the password. Check the internet and try again. / പാസ്‌വേഡ് മാറ്റാനായില്ല, ഇന്റർനെറ്റ് നോക്കി വീണ്ടും ശ്രമിക്കുക.');
                 }
             }
         };
