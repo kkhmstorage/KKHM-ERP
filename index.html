@@ -7947,7 +7947,7 @@
                 if (upiBtn) {
                     const cleanName = (db.settings.accName || 'KKHM College').replace(/&/g, 'and').replace(/[^a-zA-Z0-9 ]/g, '').trim();
                     const cleanAmt = parseFloat(fin.currentDue).toFixed(2);
-                    upiBtn.href = `upi://pay?pa=${encodeURIComponent(db.settings.upi)}&pn=${encodeURIComponent(cleanName)}&am=${cleanAmt}&cu=INR&tn=KKHM%20College%20Fee`;
+                    upiBtn.href = `upi://pay?pa=${encodeURIComponent(db.settings.upi)}&pn=${encodeURIComponent(cleanName)}&am=${cleanAmt}&cu=INR&tn=${encodeURIComponent('KKHM Fee ' + std.admNo)}`;
                     upiBtn.target = '_blank';
                     upiBtn.rel = 'noopener noreferrer';
                     upiBtn.onclick = function() {
@@ -8048,7 +8048,8 @@
                 }
             }
             const amt = (numAmt > 0 ? numAmt : 0).toFixed(2);
-            const note = encodeURIComponent('KKHM College Fee');
+            const payAdm = window.currentUser && window.currentUser.role === 'parent' ? (window.currentUser.admNo || (window.currentUser.data && window.currentUser.data.admNo) || '') : '';
+            const note = encodeURIComponent(payAdm ? 'KKHM Fee ' + payAdm : 'KKHM College Fee');
 
             // 1. Immediately copy UPI ID to clipboard as a safety guarantee
             if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -8185,7 +8186,7 @@
                         <img src="${db.settings.qrCodeUrl}" class="w-44 h-44 object-contain mb-3 mx-auto border-4 border-white rounded-xl shadow">
                         <p class="text-sm font-bold text-slate-600 mb-2">Scan & Pay via UPI</p>
                         ${fin.currentDue > 0 && db.settings.upi ? `
-                            <a href="upi://pay?pa=${encodeURIComponent(db.settings.upi)}&pn=${encodeURIComponent((db.settings.accName || 'KKHM College').replace(/&/g, 'and').replace(/[^a-zA-Z0-9 ]/g, '').trim())}&am=${parseFloat(fin.currentDue).toFixed(2)}&cu=INR&tn=KKHM%20College%20Fee"
+                            <a href="upi://pay?pa=${encodeURIComponent(db.settings.upi)}&pn=${encodeURIComponent((db.settings.accName || 'KKHM College').replace(/&/g, 'and').replace(/[^a-zA-Z0-9 ]/g, '').trim())}&am=${parseFloat(fin.currentDue).toFixed(2)}&cu=INR&tn=${encodeURIComponent('KKHM Fee ' + std.admNo)}"
                                target="_blank"
                                rel="noopener noreferrer"
                                onclick="if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText('${db.settings.upi}').catch(()=>{}); } if(window.showToast){ window.showToast('Opening UPI apps for ₹${fin.currentDue}...', 'info'); }"
@@ -8195,6 +8196,7 @@
                         ` : ''}
                     </div>
                 </div>
+                ${window.foParentClaimCard ? window.foParentClaimCard(std, fin) : ''}
                 ${fin.currentDue > 0 ? `<div class="bg-rose-50 text-rose-800 p-4 rounded-xl text-center border border-rose-200 font-bold mb-6"><i class="fas fa-exclamation-circle mr-2"></i> You have an outstanding due of ₹${fin.currentDue}. Please pay using the bank details above.</div>` : `<div class="bg-emerald-50 text-emerald-800 p-4 rounded-xl text-center border border-emerald-200 font-bold mb-6"><i class="fas fa-check-circle mr-2 text-emerald-500"></i> All current dues cleared!</div>`}
                 <div class="bg-white border rounded-2xl p-6 shadow-sm">
                     <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b pb-3 mb-4 gap-2">
@@ -9236,12 +9238,14 @@
             const today = window.foToday();
             const todayRows = window.foAllReceipts().filter(r => r.f.date === today);
             const todayTotal = todayRows.reduce((t, r) => t + (r.f.amount || 0), 0);
+            const onlineWaiting = window.foClaims().filter(c => c.status === 'pending').length;
 
             const tab = (id, icon, label) => `<button onclick="window.foSwitch('${id}')" class="px-4 py-2.5 font-black text-xs md:text-sm rounded-xl transition flex items-center gap-2 cursor-pointer ${st.sub === id ? 'bg-[#064e3b] text-white shadow' : 'text-slate-600 hover:bg-slate-100'}"><i class="fas ${icon}"></i>${label}</button>`;
 
             let body = '';
             if (st.sub === 'receipts') body = window.foRenderReceipts();
             else if (st.sub === 'handover') body = window.foRenderHandover();
+            else if (st.sub === 'online') body = window.foRenderOnline();
             else body = window.foRenderCollect();
 
             return `
@@ -9256,9 +9260,10 @@
                             <div class="bg-white border rounded-xl px-4 py-2 shadow-sm ${pendingTotal > 0 ? 'border-amber-300 bg-amber-50' : ''}"><p class="text-[10px] font-bold text-slate-400 uppercase">Not yet handed over</p><p class="text-lg font-black ${pendingTotal > 0 ? 'text-amber-700' : 'text-slate-700'}">${window.foMoney(pendingTotal)}</p><p class="text-[10px] text-slate-400">${pending.length} receipts</p></div>
                         </div>
                     </div>
-                    <div class="bg-white border rounded-2xl p-1.5 flex gap-1 w-fit shadow-sm">
+                    <div class="bg-white border rounded-2xl p-1.5 flex flex-wrap gap-1 w-fit shadow-sm">
                         ${tab('collect', 'fa-hand-holding-usd', 'Collect')}
                         ${tab('receipts', 'fa-receipt', 'Receipts')}
+                        ${tab('online', 'fa-mobile-alt', 'Online' + (onlineWaiting ? ' (' + onlineWaiting + ')' : ''))}
                         ${tab('handover', 'fa-people-arrows', 'Hand over')}
                     </div>
                     ${body}
@@ -9399,6 +9404,46 @@
                 </div>`;
         };
 
+        // Records one payment: appends it to the student's feeHistory (seen by the parent) and,
+        // for monthly fee / arrears, updates the due exactly like the existing payment form.
+        // Used by the Collect form and by approving a parent's online (UTR) payment.
+        window.foRecord = function(std, p) {
+            const year = window.getCurrentAcademicYear();
+            const store = window.foStore();
+            store.seq += 1;
+            const receiptNo = 'FO-' + String(store.seq).padStart(4, '0');
+            const entry = {
+                receiptNo,
+                date: window.foToday(),
+                dateTime: new Date().toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
+                amount: p.amount,
+                month: p.monthText,
+                academicYear: year,
+                paymentCategory: p.head === 'fee' ? 'current' : (p.head === 'arrears' ? 'arrears' : 'other'),
+                addedBy: window.currentUser ? window.currentUser.name : 'Admin',
+                src: 'fo',
+                head: p.head,
+                mode: p.mode
+            };
+            if (p.ref) entry.ref = p.ref;
+            if (p.paidOn) entry.paidOn = p.paidOn;
+            if (p.head === 'fee') {
+                std.totalPaid = (std.totalPaid || 0) + p.amount;
+            } else if (p.head === 'arrears') {
+                const before = Math.max(0, parseInt(std.previousArrears) || 0);
+                std.previousArrears = Math.max(0, before - p.amount);
+                entry.arrCut = before - std.previousArrears;   // how much was taken off, so a cancel can put back exactly that
+            }
+            if (!std.feeHistory) std.feeHistory = [];
+            std.feeHistory.push(entry);
+            return entry;
+        };
+
+        // Month value "2026-08" -> "August 2026" (same wording as the existing payment form).
+        window.foMonthText = function(mv) {
+            return new Date(mv + '-01T00:00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' });
+        };
+
         window.foSave = function(e) {
             e.preventDefault();
             if (!window.foIsAdmin()) return;
@@ -9414,18 +9459,16 @@
             const mode = document.getElementById('foMode').value;
             const ref = (document.getElementById('foRef').value || '').trim();
             if (!amt || amt <= 0) { window.showToast("Enter the amount.", "error"); return; }
+            if (ref && window.foRefUsed(ref)) { window.showToast("This transaction ref. is already on another receipt.", "error"); return; }
 
             const year = window.getCurrentAcademicYear();
             let monthText = '';
-            let category = 'other';
             if (head === 'fee') {
                 const mv = document.getElementById('foMonth').value;
                 if (!/^\d{4}-\d{2}$/.test(mv)) { window.showToast("Choose the month.", "error"); return; }
-                monthText = new Date(mv + '-01T00:00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' });
-                category = 'current';
+                monthText = window.foMonthText(mv);
             } else if (head === 'arrears') {
                 monthText = 'Previous Arrears Clearance';
-                category = 'arrears';
             } else if (head === 'other') {
                 const note = (document.getElementById('foNote').value || '').trim();
                 if (!note) { window.showToast("Write what the payment is for.", "error"); return; }
@@ -9434,42 +9477,188 @@
                 monthText = window.FO_HEADS[head].label + ' (' + year + ')';
             }
 
-            const store = window.foStore();
-            store.seq += 1;
-            const receiptNo = 'FO-' + String(store.seq).padStart(4, '0');
-            const now = new Date();
-            const entry = {
-                receiptNo,
-                date: window.foToday(),
-                dateTime: now.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
-                amount: amt,
-                month: monthText,
-                academicYear: year,
-                paymentCategory: category,
-                addedBy: window.currentUser ? window.currentUser.name : 'Admin',
-                src: 'fo',
-                head,
-                mode
-            };
-            if (ref) entry.ref = ref;
-
-            if (head === 'fee') {
-                std.totalPaid = (std.totalPaid || 0) + amt;
-            } else if (head === 'arrears') {
-                const before = Math.max(0, parseInt(std.previousArrears) || 0);
-                std.previousArrears = Math.max(0, before - amt);
-                entry.arrCut = before - std.previousArrears;   // how much was taken off, so a cancel can put back exactly that
-            }
-            if (!std.feeHistory) std.feeHistory = [];
-            std.feeHistory.push(entry);
-
+            const entry = window.foRecord(std, { head, amount: amt, monthText, mode, ref });
             window.saveDB();
-            window.showToast(`${window.foMoney(amt)} saved. Receipt ${receiptNo}.`);
+            window.showToast(`${window.foMoney(amt)} saved. Receipt ${entry.receiptNo}.`);
             const fin = window.getStudentFinancials(std);
             window.displayReceiptModal({
-                receiptNo, date: entry.dateTime, name: std.name, admNo: std.admNo, class: std.class,
+                receiptNo: entry.receiptNo, date: entry.dateTime, name: std.name, admNo: std.admNo, class: std.class,
                 month: monthText, amount: amt, balance: fin.currentDue, phone: std.phone || '', academicYear: year
             });
+            window.renderApp();
+        };
+
+        // ---------- Online payments: parent enters the UPI reference (UTR), admin approves ----------
+        // A parent's entry is only a claim. Nothing reaches feeHistory or the due until the admin
+        // finds the money in the bank statement and presses Approve.
+        window.foClaims = function() {
+            const st = window.foStore();
+            if (!st.claims) st.claims = [];
+            return st.claims;
+        };
+
+        window.foNormRef = function(v) {
+            return String(v || '').replace(/\s+/g, '').toUpperCase();
+        };
+
+        // True if this UTR / transaction ref. is already on a receipt or on a claim that is not rejected.
+        window.foRefUsed = function(ref, exceptClaimId) {
+            const r = window.foNormRef(ref);
+            if (!r) return false;
+            const inClaims = window.foClaims().some(c => c.id !== exceptClaimId && c.status !== 'rejected' && window.foNormRef(c.utr) === r);
+            const inReceipts = (db.students || []).some(s => (s.feeHistory || []).some(f => f && f.ref && window.foNormRef(f.ref) === r));
+            return inClaims || inReceipts;
+        };
+
+        window.foParentStudent = function() {
+            const adm = window.currentUser?.data?.admNo || window.currentUser?.admNo;
+            return adm ? window.foFindStudent(adm) : null;
+        };
+
+        window.foParentClaimCard = function(std, fin) {
+            if (!std) return '';
+            const mine = window.foClaims().filter(c => String(c.admNo) === String(std.admNo)).slice(-5).reverse();
+            const badge = c => c.status === 'approved'
+                ? `<span class="bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full">Approved${c.receiptNo ? ' • ' + window.escHTML(c.receiptNo) : ''}</span>`
+                : (c.status === 'rejected'
+                    ? `<span class="bg-rose-100 text-rose-800 font-bold px-2 py-0.5 rounded-full">Not accepted${c.reason ? ': ' + window.escHTML(c.reason) : ''}</span>`
+                    : `<span class="bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full">Waiting for office check</span>`);
+            return `
+                <div class="bg-white border border-emerald-200 rounded-2xl p-5 sm:p-6 shadow-sm mb-6">
+                    <h4 class="font-black text-slate-800 flex items-center gap-2 mb-1"><i class="fas fa-mobile-alt text-emerald-600"></i>Paid by UPI? Tell the office</h4>
+                    <p class="text-xs text-slate-500 mb-4">After paying, copy the 12-digit <b>UPI Ref. No. / UTR</b> from the payment app's success screen and send it here. The office checks it with the bank and then it is added to your fee record. ഫീസ് അടച്ച ശേഷം UPI റഫറൻസ് നമ്പർ (UTR) ഇവിടെ നൽകുക.</p>
+                    <form onsubmit="window.foSubmitClaim(event)" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                        <div>
+                            <label class="text-[11px] font-bold text-slate-500 uppercase">Amount paid (₹)</label>
+                            <input id="foClAmt" type="number" min="1" step="1" required value="${fin && fin.currentDue > 0 ? fin.currentDue : ''}" class="mt-1 w-full border border-slate-300 rounded-xl p-2.5 text-sm font-black outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <div class="sm:col-span-2">
+                            <label class="text-[11px] font-bold text-slate-500 uppercase">UPI Ref. No. / UTR (12 digits)</label>
+                            <input id="foClUtr" type="text" inputmode="numeric" maxlength="14" required placeholder="e.g. 412345678901" class="mt-1 w-full border border-slate-300 rounded-xl p-2.5 text-sm font-mono font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <div>
+                            <label class="text-[11px] font-bold text-slate-500 uppercase">Paid on</label>
+                            <input id="foClDate" type="date" required value="${window.foToday()}" max="${window.foToday()}" class="mt-1 w-full border border-slate-300 rounded-xl p-2.5 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                        </div>
+                        <button type="submit" class="sm:col-span-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black py-3 rounded-xl shadow-sm transition cursor-pointer"><i class="fas fa-paper-plane mr-2"></i>Send to office</button>
+                    </form>
+                    ${mine.length ? `<div class="mt-4 border-t pt-3 space-y-1.5">${mine.map(c => `<p class="text-xs flex flex-wrap justify-between gap-2"><span><b>${window.foMoney(c.amount)}</b> • <span class="font-mono">${window.escHTML(c.utr)}</span> • ${window.escHTML(c.paidOn)}</span>${badge(c)}</p>`).join('')}</div>` : ''}
+                </div>`;
+        };
+
+        window.foSubmitClaim = function(e) {
+            e.preventDefault();
+            if (!window.currentUser || window.currentUser.role !== 'parent') return;
+            if (!window.cloudSynced) { window.showToast("Not connected yet. Check the internet and reload, then try again.", "error"); return; }
+            const std = window.foParentStudent();
+            if (!std) return;
+            const amt = parseInt(document.getElementById('foClAmt').value, 10);
+            const utr = window.foNormRef(document.getElementById('foClUtr').value);
+            const paidOn = document.getElementById('foClDate').value;
+            if (!amt || amt <= 0 || amt > 500000) { window.showToast("Enter the amount you paid.", "error"); return; }
+            if (!/^\d{12}$/.test(utr)) { window.showToast("The UPI Ref. No. (UTR) has 12 digits. Please check it.", "error"); return; }
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(paidOn) || paidOn > window.foToday()) { window.showToast("Choose the date you paid.", "error"); return; }
+            if (window.foRefUsed(utr)) { window.showToast("This UPI Ref. No. has already been sent.", "error"); return; }
+            const pendingMine = window.foClaims().filter(c => String(c.admNo) === String(std.admNo) && c.status === 'pending').length;
+            if (pendingMine >= 3) { window.showToast("You already have 3 payments waiting for the office. Please wait until they are checked.", "error"); return; }
+
+            window.foClaims().push({
+                id: 'C' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                admNo: std.admNo,
+                amount: amt,
+                utr,
+                paidOn,
+                sentAt: new Date().toISOString(),
+                status: 'pending'
+            });
+            window.saveDB();
+            window.showToast("Sent. The office will check it and add it to your fee record.");
+            window.renderApp();
+        };
+
+        window.foRenderOnline = function() {
+            const claims = window.foClaims();
+            const pending = claims.filter(c => c.status === 'pending');
+            const done = claims.filter(c => c.status !== 'pending').slice(-20).reverse();
+            const row = c => {
+                const s = window.foFindStudent(c.admNo);
+                const fin = s ? window.getStudentFinancials(s) : null;
+                const arrears = s ? Math.max(0, parseInt(s.previousArrears) || 0) : 0;
+                return `
+                    <div class="p-4 border-t first:border-t-0 grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                        <div class="md:col-span-4">
+                            <b class="text-slate-800">${s ? window.escHTML(s.name) : 'Unknown student'}</b>
+                            <p class="text-[11px] text-slate-400">${window.escHTML(c.admNo)}${s ? ' • ' + window.escHTML(s.class) : ''}${fin ? ' • due ' + window.foMoney(fin.currentDue) : ''}</p>
+                        </div>
+                        <div class="md:col-span-3">
+                            <p class="text-lg font-black text-emerald-700">${window.foMoney(c.amount)}</p>
+                            <p class="text-[11px] text-slate-500">UTR <b class="font-mono text-slate-800 select-all">${window.escHTML(c.utr)}</b> • paid ${window.escHTML(c.paidOn)}</p>
+                        </div>
+                        <div class="md:col-span-5 flex flex-wrap gap-2 md:justify-end items-center">
+                            ${s ? `
+                            <select id="foApHead_${c.id}" class="border border-slate-300 rounded-lg p-2 text-xs font-bold bg-white" onchange="document.getElementById('foApMonth_${c.id}').classList.toggle('hidden', this.value !== 'fee')">
+                                <option value="fee">Monthly fee</option>
+                                ${arrears > 0 ? '<option value="arrears">Previous arrears</option>' : ''}
+                            </select>
+                            <input id="foApMonth_${c.id}" type="month" value="${window.foNextMonth(s)}" class="border border-slate-300 rounded-lg p-1.5 text-xs font-bold">
+                            <button data-id="${c.id}" onclick="window.foApproveClaim(this.dataset.id)" class="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black px-3 py-2 rounded-lg cursor-pointer"><i class="fas fa-check mr-1"></i>Approve</button>` : ''}
+                            <button data-id="${c.id}" onclick="window.foRejectClaim(this.dataset.id)" class="bg-white border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-black px-3 py-2 rounded-lg cursor-pointer">Reject</button>
+                        </div>
+                    </div>`;
+            };
+            return `
+                <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900"><i class="fas fa-info-circle mr-1"></i>Parents send these after paying by UPI. Before approving, find the <b>same UTR and amount</b> in the college bank account statement. Approving makes a receipt and the parent sees it at once.</div>
+                <div class="bg-white border rounded-2xl shadow-sm overflow-hidden">
+                    <div class="p-4 border-b font-black text-slate-800">Waiting for check (${pending.length})</div>
+                    ${pending.map(row).join('') || '<p class="p-8 text-center text-slate-400 text-sm">Nothing waiting.</p>'}
+                </div>
+                ${done.length ? `
+                <details class="bg-white border rounded-2xl shadow-sm">
+                    <summary class="p-4 cursor-pointer text-sm font-bold text-slate-600">Checked earlier (last ${done.length})</summary>
+                    <div class="px-4 pb-4 space-y-1.5">${done.map(c => { const s = window.foFindStudent(c.admNo); return `<p class="text-xs flex flex-wrap justify-between gap-2 border-t pt-1.5"><span>${s ? window.escHTML(s.name) : window.escHTML(c.admNo)} • ${window.foMoney(c.amount)} • <span class="font-mono">${window.escHTML(c.utr)}</span></span><span class="${c.status === 'approved' ? 'text-emerald-700' : 'text-rose-700'} font-bold">${c.status === 'approved' ? 'Approved ' + window.escHTML(c.receiptNo || '') : 'Rejected: ' + window.escHTML(c.reason || '')} — ${window.escHTML(c.by || '')}</span></p>`; }).join('')}</div>
+                </details>` : ''}`;
+        };
+
+        window.foApproveClaim = function(id) {
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) { window.showToast("Cloud data not loaded yet. Reload and try again.", "error"); return; }
+            const c = window.foClaims().find(x => x.id === id);
+            if (!c || c.status !== 'pending') return;
+            const std = window.foFindStudent(c.admNo);
+            if (!std) { window.showToast("Student not found.", "error"); return; }
+            const head = document.getElementById('foApHead_' + id)?.value || 'fee';
+            let monthText = 'Previous Arrears Clearance';
+            if (head === 'fee') {
+                const mv = document.getElementById('foApMonth_' + id)?.value || '';
+                if (!/^\d{4}-\d{2}$/.test(mv)) { window.showToast("Choose the month.", "error"); return; }
+                monthText = window.foMonthText(mv);
+            }
+            if (window.foRefUsed(c.utr, c.id)) { window.showToast("This UTR is already on another receipt.", "error"); return; }
+            if (!confirm(`Approve ${window.foMoney(c.amount)} from ${std.name}?\nUTR ${c.utr}, paid ${c.paidOn}\nFor: ${monthText}\n\nOnly approve if this UTR and amount are in the bank statement.`)) return;
+
+            const entry = window.foRecord(std, { head, amount: c.amount, monthText, mode: 'UPI', ref: c.utr, paidOn: c.paidOn });
+            c.status = 'approved';
+            c.receiptNo = entry.receiptNo;
+            c.by = window.currentUser ? window.currentUser.name : 'Admin';
+            c.checkedOn = window.foToday();
+            window.saveDB();
+            window.showToast(`Approved. Receipt ${entry.receiptNo}.`);
+            window.renderApp();
+        };
+
+        window.foRejectClaim = function(id) {
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) { window.showToast("Cloud data not loaded yet. Reload and try again.", "error"); return; }
+            const c = window.foClaims().find(x => x.id === id);
+            if (!c || c.status !== 'pending') return;
+            const reason = (prompt(`Reject UTR ${c.utr} (${window.foMoney(c.amount)})?\n\nReason the parent will see (e.g. "Not found in bank statement"):`) || '').trim().slice(0, 80);
+            if (!reason) return;
+            c.status = 'rejected';
+            c.reason = reason;
+            c.by = window.currentUser ? window.currentUser.name : 'Admin';
+            c.checkedOn = window.foToday();
+            window.saveDB();
+            window.showToast("Rejected.");
             window.renderApp();
         };
 
