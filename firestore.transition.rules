@@ -1,0 +1,76 @@
+rules_version = '2';
+
+// CHANGE-OVER rules for KKHM ERP (Step 2 in SECURITY-SETUP.md).
+// The college database stays open exactly as it is today, so the old login keeps working while
+// login accounts are made. The new parts (accounts, roles, requests) are already protected.
+// Replace with firestore.rules after "Finish setup".
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function roleDoc() { return get(/databases/$(database)/documents/roles/$(request.auth.uid)); }
+    function hasRole() { return signedIn() && exists(/databases/$(database)/documents/roles/$(request.auth.uid)); }
+    function isStaff() { return hasRole() && roleDoc().data.role in ['admin', 'admin1', 'mentor', 'leader', 'teacher']; }
+    function isAdmin() { return hasRole() && roleDoc().data.role == 'admin'; }
+    function isParent() { return hasRole() && roleDoc().data.role == 'parent'; }
+
+    // The whole college database.
+    match /erp_system/database {
+      allow read, write: if true;   // as today, only during the change-over
+    }
+
+    // Which account version a login name uses. Anyone may look up one name (needed before login),
+    // nobody but the admin may list them or change them.
+    match /accounts/{key} {
+      allow get: if true;
+      allow list, write: if isAdmin();
+    }
+
+    // Who each login is. A person may read their own, and may only switch off "mustChange"
+    // after choosing their own password. Everything else is the admin's.
+    match /roles/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list, create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChange'])
+            && request.resource.data.mustChange == false);
+    }
+
+    // What a parent sends to the office (UPI UTR, achievement, photo). A parent can only send for
+    // their own child, cannot change or delete it afterwards, and a UTR can be sent only once
+    // (its document id is the UTR). Staff mark them approved / rejected.
+    match /requests/{id} {
+      allow create: if isParent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.admNo == roleDoc().data.admNo
+        && request.resource.data.status == 'pending'
+        && request.resource.data.sentAt is string
+        && request.resource.data.keys().hasOnly(['uid', 'admNo', 'status', 'sentAt', 'type', 'amount', 'utr', 'paidOn', 'note', 'remark', 'url', 'name'])
+        && (
+          (request.resource.data.type == 'utr'
+            && request.resource.data.utr is string
+            && request.resource.data.utr.matches('^[0-9]{12}$')
+            && id == 'utr_' + request.resource.data.utr
+            && request.resource.data.amount is int
+            && request.resource.data.amount > 0 && request.resource.data.amount <= 500000
+            && request.resource.data.paidOn is string)
+          || (request.resource.data.type == 'achievement'
+            && request.resource.data.note is string && request.resource.data.note.size() <= 200
+            && (!('remark' in request.resource.data) || request.resource.data.remark.size() <= 200))
+          || (request.resource.data.type == 'photo'
+            && request.resource.data.url is string && request.resource.data.url.size() <= 500
+            && request.resource.data.url.matches('^https://.*'))
+        );
+      allow get: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow list: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update: if isStaff();
+      allow delete: if false;
+    }
+
+    // Anything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

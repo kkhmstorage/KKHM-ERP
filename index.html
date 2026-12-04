@@ -1439,7 +1439,8 @@
     </div>
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getFirestore, initializeFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, initializeFirestore, doc, getDoc, setDoc, collection, query, where, getDocs, updateDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword, updatePassword } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 
         // FIREBASE SETUP
         const firebaseConfig = {
@@ -1575,12 +1576,12 @@
                 defaultStaff.forEach(def => {
                     const existing = db.settings.staffAccounts.find(s => s.id === def.id || (s.username && s.username.toLowerCase() === def.username.toLowerCase()));
                     if (!existing) {
-                        db.settings.staffAccounts.push(def);
+                        db.settings.staffAccounts.push(db.settings.secureLogin ? (({ password, ...rest }) => rest)(def) : def);
                     } else {
                         if (!existing.role) existing.role = def.role;
                         if (!existing.name) existing.name = def.name;
                         if (!existing.category) existing.category = def.category;
-                        if (!existing.password) existing.password = def.password;
+                        if (!existing.password && !db.settings.secureLogin) existing.password = def.password;
                     }
                 });
             }
@@ -1594,10 +1595,10 @@
                 if(!s.discontinuationHistory) s.discontinuationHistory = [];
                 if(!s.academicHistory) s.academicHistory = {};
                 if(s.previousArrears === undefined || s.previousArrears === null) s.previousArrears = 0;
-                if(!s.password) s.password = 'pass';
+                if(!s.password && !db.settings.secureLogin) s.password = 'pass';
             });
             db.teachers.forEach(t => {
-                if(!t.password) t.password = t.phone || '123456';
+                if(!t.password && !db.settings.secureLogin) t.password = t.phone || '123456';
             });
             db.exams.forEach(ex => { if (ex.isPublished === undefined) ex.isPublished = false; });
         }
@@ -9819,8 +9820,762 @@
             window.renderApp();
         };
 
+        // ==========================================
+        // SECURE LOGIN (Firebase Authentication)
+        // Passwords move out of the database into Firebase Authentication, and Firestore rules
+        // (firestore.rules) decide who may read or write. The login screen looks the same:
+        // people still type their username / admission no. and password.
+        //
+        //  accounts/{key}   -> { v }  public "get" only: which account version a login name uses
+        //  accounts/-setup  -> { done } set when every account exists and stored passwords are removed
+        //  roles/{uid}      -> { role, type, refId, key, name, admNo, mustChange, v }  admin-managed
+        //  requests/{id}    -> things a parent sends (UPI UTR, achievement, photo); staff process them
+        //
+        // Until setup is done, people without an account still use the old login, so nobody is
+        // locked out while accounts are being created.
+        // ==========================================
+        const LOGIN_DOMAIN = 'kkhm-erp.app';                 // never emailed; only forms a unique login id
+        const STAFF_ROLES = ['admin', 'admin1', 'mentor', 'leader', 'teacher'];
+        const auth = getAuth(app);
+        // A second Firebase app, used only by the admin to create other people's accounts
+        // without signing the admin out.
+        const provApp = initializeApp(firebaseConfig, 'kkhm-provisioner');
+        const provAuth = getAuth(provApp);
+
+        window.authRole = null;          // roles/{uid} of the signed-in person (null = old login)
+        window.authUid = null;
+
+        window.authKey = function(u) {
+            return String(u || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+        };
+        window.authEmail = function(key, v) {
+            return `${key}${v > 1 ? '.v' + v : ''}@${LOGIN_DOMAIN}`;
+        };
+
+        window.getSetupState = async function() {
+            try {
+                const s = await getDoc(doc(firestore, 'accounts', '-setup'));
+                const done = !!(s.exists() && s.data().done);
+                localStorage.setItem('kkhm_secure_done', done ? '1' : '0');
+                return { done };
+            } catch (e) {
+                return { done: localStorage.getItem('kkhm_secure_done') === '1' };
+            }
+        };
+
+        function showLoginError(msg) {
+            const err = document.getElementById('loginError');
+            if (err) { err.innerText = msg; err.classList.remove('hidden'); }
+        }
+
+        function showLoginScreen() {
+            const app = document.getElementById('appContainer');
+            if (app) app.classList.add('hidden');
+            const ls = document.getElementById('loginScreen');
+            if (ls) ls.classList.remove('hidden', 'opacity-0', 'pointer-events-none');
+        }
+
+        // Load the database as the signed-in person (the rules check who is asking).
+        async function loadCloudAsUser() {
+            try {
+                const snap = await getDoc(dbRef);
+                if (snap.exists()) {
+                    const data = snap.data();
+                    if (data && data.students) {
+                        db = data;
+                        normalizeDB();
+                        initBranding();
+                        try { localStorage.setItem('kkhm_erp_cached_database', JSON.stringify(db)); } catch (e) {}
+                    }
+                }
+                window.cloudSynced = true;
+                return true;
+            } catch (e) {
+                console.warn('KKHM ERP: could not load database as signed-in user', e);
+                return false;
+            }
+        }
+
+        // Turn a roles document into the same currentUser shape the rest of the app already uses.
+        function buildCurrentUser(role) {
+            if (role.type === 'student') {
+                const std = (db.students || []).find(s => String(s.admNo).trim() === String(role.refId).trim());
+                if (!std) return null;
+                return { role: 'parent', name: std.name, className: std.class, batch: std.class, data: std, admNo: std.admNo };
+            }
+            if (role.type === 'teacher') {
+                const t = (db.teachers || []).find(x => String(x.id) === String(role.refId));
+                if (!t) return { role: 'teacher', name: role.name, id: role.refId, teacherCode: role.refId };
+                return { role: 'teacher', name: t.name, id: t.id, teacherCode: t.teacherCode || t.shortName || t.id, data: t };
+            }
+            const st = ((db.settings && db.settings.staffAccounts) || []).find(x => String(x.id) === String(role.refId));
+            return { role: role.role, name: st ? st.name : role.name, id: role.refId, teacherCode: role.refId, isStaffAccount: true };
+        }
+
+        // After Firebase sign-in (fresh or remembered): check the role, load data, open the app.
+        window.startAuthSession = async function(fbUser, silent) {
+            let role = null;
+            try {
+                const r = await getDoc(doc(firestore, 'roles', fbUser.uid));
+                role = r.exists() ? r.data() : null;
+            } catch (e) {
+                if (silent && localStorage.getItem('kkhm_auth_role')) {
+                    try { role = JSON.parse(localStorage.getItem('kkhm_auth_role')); } catch (x) {}
+                }
+            }
+            if (!role) {
+                await signOut(auth).catch(() => {});
+                localStorage.removeItem('kkhm_auth_role');
+                if (!silent) showLoginError('This login is not active. Please contact the office.');
+                showLoginScreen();
+                return false;
+            }
+            window.authRole = role;
+            window.authUid = fbUser.uid;
+            localStorage.setItem('kkhm_auth_role', JSON.stringify(role));
+
+            await loadCloudAsUser();
+            const cu = buildCurrentUser(role);
+            if (!cu) {
+                await window.logout();
+                showLoginError('Account not found in the college records. Please contact the office.');
+                return false;
+            }
+            window.currentUser = cu;
+            if (cu.role === 'parent') {
+                const seen = localStorage.getItem('kkhm_notice_seen_' + cu.data.admNo);
+                if (seen) cu.data.lastReadNoticeId = seen;
+            }
+            localStorage.setItem('kkhm_erp_user', JSON.stringify(cu));
+
+            const ls = document.getElementById('loginScreen');
+            if (ls) ls.classList.add('hidden', 'opacity-0', 'pointer-events-none');
+            const appEl = document.getElementById('appContainer');
+            if (appEl) appEl.classList.remove('hidden');
+            window.setupNavigation();
+            window.renderApp();
+
+            if (cu.role === 'parent') window.loadMyRequests();
+            if (cu.role === 'admin') window.processParentRequests();
+            if (role.mustChange) window.openForcePasswordChange();
+            return true;
+        };
+
+        // ---------- Login ----------
+        const legacyHandleLogin = window.handleLogin;
+
+        window.handleLogin = async function(e) {
+            e.preventDefault();
+            const user = document.getElementById('username').value.trim();
+            const pass = document.getElementById('password').value.trim();
+            const err = document.getElementById('loginError');
+            if (err) err.classList.add('hidden');
+            const btn = e.target && e.target.querySelector ? e.target.querySelector('button[type="submit"]') : null;
+            if (btn) btn.disabled = true;
+            try {
+                const key = window.authKey(user);
+                let acc = null;
+                if (key) {
+                    try {
+                        const snap = await getDoc(doc(firestore, 'accounts', key));
+                        acc = snap.exists() ? snap.data() : null;
+                    } catch (ex) { acc = null; }
+                }
+                if (acc && acc.v) {
+                    try {
+                        const cred = await signInWithEmailAndPassword(auth, window.authEmail(key, acc.v), pass);
+                        localStorage.setItem('kkhm_auth', '1');
+                        await window.startAuthSession(cred.user, false);
+                        if (window.currentUser) window.showToast('Login successful!');
+                    } catch (ex) {
+                        showLoginError(ex && ex.code === 'auth/too-many-requests'
+                            ? 'Too many wrong tries. Please wait a few minutes and try again.'
+                            : 'Invalid Credentials! Check username/password.');
+                    }
+                    return;
+                }
+                const setup = await window.getSetupState();
+                if (setup.done) { showLoginError('Invalid Credentials! Check username/password.'); return; }
+                legacyHandleLogin(e);   // during the change-over only
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        const legacyLogout = window.logout;
+        window.logout = async function() {
+            window.authRole = null;
+            window.authUid = null;
+            window.myRequests = null;
+            window.pendingRequests = null;
+            localStorage.removeItem('kkhm_auth');
+            localStorage.removeItem('kkhm_auth_role');
+            document.getElementById('forcePassModal')?.remove();
+            try { await signOut(auth); } catch (e) {}
+            legacyLogout();
+        };
+
+        // ---------- Saving ----------
+        // A parent cannot write the shared database any more (the rules refuse it). Parent actions
+        // go to requests/ instead; anything else a parent page changes is kept on the phone only.
+        const coreSaveDB = window.saveDB;
+        window.saveDB = function() {
+            if (window.authRole && window.authRole.role === 'parent') {
+                try {
+                    const cu = window.currentUser;
+                    if (cu && cu.data) {
+                        const std = (db.students || []).find(s => String(s.admNo).trim() === String(cu.data.admNo).trim());
+                        if (std && std.lastReadNoticeId) localStorage.setItem('kkhm_notice_seen_' + std.admNo, std.lastReadNoticeId);
+                    }
+                } catch (e) {}
+                return;
+            }
+            return coreSaveDB();
+        };
+
+        // ---------- Parent requests ----------
+        window.isAuthParent = function() {
+            return !!(window.authRole && window.authRole.role === 'parent' && window.currentUser && window.currentUser.role === 'parent');
+        };
+
+        window.loadMyRequests = async function() {
+            if (!window.isAuthParent()) return;
+            try {
+                const qs = await getDocs(query(collection(firestore, 'requests'), where('uid', '==', window.authUid)));
+                window.myRequests = qs.docs.map(d => ({ id: d.id, ...d.data() }));
+                if (window.parentTab === 'fees' && window.currentTab === 'parent_portal') window.renderApp();
+            } catch (e) {
+                console.warn('KKHM ERP: could not load my requests', e);
+            }
+        };
+
+        async function sendRequest(id, data) {
+            const body = {
+                uid: window.authUid,
+                admNo: String(window.authRole.admNo),
+                status: 'pending',
+                sentAt: new Date().toISOString(),
+                ...data
+            };
+            if (id) await setDoc(doc(firestore, 'requests', id), body);
+            else await setDoc(doc(collection(firestore, 'requests')), body);
+        }
+
+        const legacySubmitClaim = window.foSubmitClaim;
+        window.foSubmitClaim = async function(e) {
+            if (!window.isAuthParent()) return legacySubmitClaim(e);
+            e.preventDefault();
+            const std = window.foParentStudent();
+            if (!std) return;
+            const amt = parseInt(document.getElementById('foClAmt').value, 10);
+            const utr = window.foNormRef(document.getElementById('foClUtr').value);
+            const paidOn = document.getElementById('foClDate').value;
+            if (!amt || amt <= 0 || amt > 500000) { window.showToast("Enter the amount you paid.", "error"); return; }
+            if (!/^\d{12}$/.test(utr)) { window.showToast("The UPI Ref. No. (UTR) has 12 digits. Please check it.", "error"); return; }
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(paidOn) || paidOn > window.foToday()) { window.showToast("Choose the date you paid.", "error"); return; }
+            const mine = (window.myRequests || []).filter(r => r.type === 'utr' && r.status === 'pending').length;
+            if (mine >= 3) { window.showToast("You already have 3 payments waiting for the office. Please wait until they are checked.", "error"); return; }
+            try {
+                // The document id is the UTR itself, so the same UTR can never be sent twice (the rules refuse it).
+                await sendRequest('utr_' + utr, { type: 'utr', amount: amt, utr, paidOn });
+                window.showToast("Sent. The office will check it and add it to your fee record.");
+                await window.loadMyRequests();
+                window.renderApp();
+            } catch (ex) {
+                window.showToast("This UPI Ref. No. has already been sent, or the connection failed.", "error");
+            }
+        };
+
+        const legacyParentAddAch = window.parentAddAch;
+        window.parentAddAch = async function() {
+            if (!window.isAuthParent()) return legacyParentAddAch();
+            const note = document.getElementById('pNewAch').value.trim().slice(0, 200);
+            const remark = document.getElementById('pNewAchRem').value.trim().slice(0, 200);
+            if (!note) return window.showToast('Please enter achievement title', 'error');
+            try {
+                await sendRequest(null, { type: 'achievement', note, remark, name: window.currentUser.name });
+                window.showToast('Sent. It will show here after the office opens the app.');
+                document.getElementById('pNewAch').value = '';
+                document.getElementById('pNewAchRem').value = '';
+            } catch (e) {
+                window.showToast('Could not send. Check the internet and try again.', 'error');
+            }
+        };
+
+        const legacyUploadStudentPhoto = window.uploadStudentPhoto;
+        window.uploadStudentPhoto = function(input) {
+            if (!window.isAuthParent()) return legacyUploadStudentPhoto(input);
+            const file = input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = async function(ev) {
+                const url = await window.uploadToDrive(ev.target.result, file.name);
+                if (!url || !/^https:\/\//.test(url)) return;
+                try {
+                    await sendRequest(null, { type: 'photo', url: String(url).slice(0, 500), name: window.currentUser.name });
+                    window.currentUser.data.photo = url;
+                    window.showToast('Photo sent. It will be saved after the office opens the app.');
+                    window.renderApp();
+                } catch (e) {
+                    window.showToast('Could not send the photo. Try again.', 'error');
+                }
+            };
+            reader.readAsDataURL(file);
+        };
+
+        const legacyChangeParentPassword = window.changeParentPassword;
+        window.changeParentPassword = function() {
+            if (!window.authRole) return legacyChangeParentPassword();
+            window.openForcePasswordChange(true);
+        };
+
+        // Admin: apply achievements and photos sent by parents, and collect UPI claims for Fee Office.
+        window.processParentRequests = async function() {
+            if (!window.authRole || window.authRole.role !== 'admin') return;
+            try {
+                const qs = await getDocs(query(collection(firestore, 'requests'), where('status', '==', 'pending')));
+                const reqs = qs.docs.map(d => ({ id: d.id, ...d.data() }));
+                window.pendingRequests = reqs.filter(r => r.type === 'utr');
+                let changed = false;
+                for (const r of reqs) {
+                    if (r.type !== 'achievement' && r.type !== 'photo') continue;
+                    const std = window.foFindStudent(r.admNo);
+                    if (std && r.type === 'achievement' && r.note) {
+                        std.achievements = std.achievements || [];
+                        std.achievements.push({ date: String(r.sentAt || '').slice(0, 10), note: String(r.note), remark: String(r.remark || ''), addedBy: (r.name || std.name) + ' (Parent)' });
+                        changed = true;
+                    } else if (std && r.type === 'photo' && /^https:\/\//.test(r.url || '')) {
+                        std.photo = r.url;
+                        changed = true;
+                    }
+                    await updateDoc(doc(firestore, 'requests', r.id), { status: std ? 'done' : 'rejected', checkedOn: window.foToday() });
+                }
+                if (changed) window.saveDB();
+                if (window.currentTab === 'feeoffice') window.renderApp();
+            } catch (e) {
+                console.warn('KKHM ERP: could not process parent requests', e);
+            }
+        };
+
+        // ---------- Fee Office: UPI claims from requests/ (plus any older ones kept in db.feeOffice.claims) ----------
+        const legacyFoClaims = window.foClaims;
+        window.foClaims = function() {
+            const legacy = legacyFoClaims();
+            const fromParent = window.isAuthParent() ? (window.myRequests || []) : (window.pendingRequests || []);
+            const extra = fromParent.filter(r => r.type === 'utr').map(r => ({ ...r, id: r.id, remote: true }));
+            if (!extra.length) return legacy;
+            // Array copy: callers that push go to the legacy list only when not signed in.
+            const all = legacy.concat(extra);
+            all.push = (...items) => legacy.push(...items);
+            return all;
+        };
+
+        const legacyApprove = window.foApproveClaim;
+        window.foApproveClaim = async function(id) {
+            const c = (window.pendingRequests || []).find(r => r.id === id);
+            if (!c) return legacyApprove(id);
+            if (!window.foIsAdmin()) return;
+            if (!window.cloudSynced) { window.showToast("Cloud data not loaded yet. Reload and try again.", "error"); return; }
+            const std = window.foFindStudent(c.admNo);
+            if (!std) { window.showToast("Student not found.", "error"); return; }
+            const head = document.getElementById('foApHead_' + id)?.value || 'fee';
+            let monthText = 'Previous Arrears Clearance';
+            if (head === 'fee') {
+                const mv = document.getElementById('foApMonth_' + id)?.value || '';
+                if (!/^\d{4}-\d{2}$/.test(mv)) { window.showToast("Choose the month.", "error"); return; }
+                monthText = window.foMonthText(mv);
+            }
+            const usedOnReceipt = (db.students || []).some(s => (s.feeHistory || []).some(f => f && f.ref && window.foNormRef(f.ref) === window.foNormRef(c.utr)));
+            if (usedOnReceipt) { window.showToast("This UTR is already on another receipt.", "error"); return; }
+            if (!confirm(`Approve ${window.foMoney(c.amount)} from ${std.name}?\nUTR ${c.utr}, paid ${c.paidOn}\nFor: ${monthText}\n\nOnly approve if this UTR and amount are in the bank statement.`)) return;
+            try {
+                // The receipt is only saved after the request is marked approved; if marking fails,
+                // the unsaved receipt is dropped by reloading, so a claim is never counted twice.
+                const entry = window.foRecord(std, { head, amount: c.amount, monthText, mode: 'UPI', ref: c.utr, paidOn: c.paidOn });
+                await updateDoc(doc(firestore, 'requests', id), { status: 'approved', receiptNo: entry.receiptNo, by: window.currentUser.name, checkedOn: window.foToday() });
+                window.saveDB();
+                window.pendingRequests = (window.pendingRequests || []).filter(r => r.id !== id);
+                window.showToast(`Approved. Receipt ${entry.receiptNo}.`);
+            } catch (e) {
+                window.showToast("Could not approve. Check the internet and reload.", "error");
+                await loadCloudAsUser();
+            }
+            window.renderApp();
+        };
+
+        const legacyReject = window.foRejectClaim;
+        window.foRejectClaim = async function(id) {
+            const c = (window.pendingRequests || []).find(r => r.id === id);
+            if (!c) return legacyReject(id);
+            if (!window.foIsAdmin()) return;
+            const reason = (prompt(`Reject UTR ${c.utr} (${window.foMoney(c.amount)})?\n\nReason the parent will see (e.g. "Not found in bank statement"):`) || '').trim().slice(0, 80);
+            if (!reason) return;
+            try {
+                await updateDoc(doc(firestore, 'requests', id), { status: 'rejected', reason, by: window.currentUser.name, checkedOn: window.foToday() });
+                window.pendingRequests = (window.pendingRequests || []).filter(r => r.id !== id);
+                window.showToast("Rejected.");
+            } catch (e) {
+                window.showToast("Could not save. Check the internet.", "error");
+            }
+            window.renderApp();
+        };
+
+        // ---------- Change own password (forced on first login with a default password) ----------
+        window.openForcePasswordChange = function(optional) {
+            let box = document.getElementById('forcePassModal');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'forcePassModal';
+                box.className = 'fixed inset-0 z-[60] bg-slate-900/70 flex items-center justify-center p-4';
+                document.body.appendChild(box);
+            }
+            box.innerHTML = `
+                <form onsubmit="window.saveOwnPassword(event)" class="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-sm space-y-4">
+                    <h3 class="text-lg font-black text-slate-800"><i class="fas fa-key text-emerald-600 mr-2"></i>${optional ? 'Change password' : 'Set your own password'}</h3>
+                    <p class="text-xs text-slate-500">${optional ? '' : 'You logged in with the first password the college gave. Please choose your own now. '}At least 6 characters. / കുറഞ്ഞത് 6 അക്ഷരം.</p>
+                    <input id="fpNew" type="password" minlength="6" required autocomplete="new-password" placeholder="New password" class="w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                    <input id="fpNew2" type="password" minlength="6" required autocomplete="new-password" placeholder="Type it again" class="w-full border border-slate-300 rounded-xl p-3 text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-500">
+                    <div class="flex gap-2">
+                        ${optional ? `<button type="button" onclick="document.getElementById('forcePassModal').remove()" class="flex-1 border rounded-xl py-3 font-bold text-slate-600 cursor-pointer">Cancel</button>` : ''}
+                        <button type="submit" class="flex-1 bg-[#064e3b] hover:bg-emerald-900 text-white rounded-xl py-3 font-black cursor-pointer">Save</button>
+                    </div>
+                </form>`;
+        };
+
+        window.saveOwnPassword = async function(e) {
+            e.preventDefault();
+            const a = document.getElementById('fpNew').value;
+            const b = document.getElementById('fpNew2').value;
+            if (a.length < 6) { window.showToast('At least 6 characters.', 'error'); return; }
+            if (a !== b) { window.showToast('The two passwords are not the same.', 'error'); return; }
+            const defaults = [window.defaultPasswordFor && window.authRole ? window.defaultPasswordFor(window.authRole) : ''];
+            if (defaults.includes(a)) { window.showToast('Choose a password different from the one the college gave.', 'error'); return; }
+            try {
+                await updatePassword(auth.currentUser, a);
+                if (window.authRole && window.authRole.mustChange) {
+                    await updateDoc(doc(firestore, 'roles', window.authUid), { mustChange: false });
+                    window.authRole.mustChange = false;
+                    localStorage.setItem('kkhm_auth_role', JSON.stringify(window.authRole));
+                }
+                document.getElementById('forcePassModal')?.remove();
+                window.showToast('Password changed.');
+            } catch (ex) {
+                if (ex && ex.code === 'auth/requires-recent-login') {
+                    window.showToast('For safety, please log out, log in again, and then change the password.', 'error');
+                } else {
+                    window.showToast('Could not change the password. Try again.', 'error');
+                }
+            }
+        };
+
+        // ---------- Admin: creating and resetting login accounts ----------
+        window.defaultPasswordFor = function(item) {
+            const key = item.key || window.authKey(item.refId || item.username || item.id);
+            if (item.type === 'student') return 'kkhm' + String(item.refId || item.admNo || key).trim().padStart(2, '0');
+            return 'kkhm' + key.padStart(2, '0');
+        };
+
+        // Everyone who should be able to log in, from the existing user lists.
+        window.loginPeople = function() {
+            const { staffItems, teacherItems, studentItems } = window.getUserManagerData();
+            const out = [];
+            staffItems.forEach(s => out.push({ type: 'staff', role: s.role, refId: s.id, key: window.authKey(s.username), name: s.name, oldPass: s.password }));
+            teacherItems.forEach(t => out.push({ type: 'teacher', role: 'teacher', refId: t.id, key: window.authKey(t.username), name: t.name, oldPass: (db.teachers.find(x => x.id === t.id) || {}).password || t.phone || '' }));
+            studentItems.filter(s => s.status !== 'discontinued').forEach(s => out.push({ type: 'student', role: 'parent', refId: String(s.admNo), admNo: String(s.admNo), key: window.authKey(s.admNo), name: s.name }));
+            return out.filter(p => p.key && p.key !== '-setup');
+        };
+
+        // A random password (no look-alike letters), for staff and teachers.
+        window.randomPassword = function() {
+            const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+            const a = new Uint32Array(8);
+            crypto.getRandomValues(a);
+            return 'kk-' + Array.from(a, n => chars[n % chars.length]).join('');
+        };
+
+        // First password for a new account. Parents: kkhm + admission no. (the college's choice), and
+        // they must change it at first login. Staff and teachers get a new random password, because
+        // their old passwords were stored openly and several are the defaults written in the app's code.
+        function firstPasswordFor(p) {
+            if (p.type === 'student') return { pass: window.defaultPasswordFor(p), mustChange: true };
+            return { pass: window.randomPassword(), mustChange: false };
+        }
+
+        // Create (or replace) the login account for one person.
+        window.provisionAccount = async function(p, password, mustChange) {
+            const accSnap = await getDoc(doc(firestore, 'accounts', p.key));
+            let v = accSnap.exists() ? (accSnap.data().v || 1) + 1 : 1;
+            let cred = null;
+            for (let tries = 0; tries < 4 && !cred; tries++, v++) {
+                const email = window.authEmail(p.key, v);
+                try {
+                    cred = await createUserWithEmailAndPassword(provAuth, email, password);
+                } catch (ex) {
+                    if (ex && ex.code === 'auth/email-already-in-use') {
+                        // Left over from an interrupted run: use it if the password matches, else try the next version.
+                        try { cred = await signInWithEmailAndPassword(provAuth, email, password); } catch (x) { cred = null; }
+                    } else {
+                        throw ex;
+                    }
+                }
+                if (cred) break;
+            }
+            if (!cred) throw new Error('could not create account');
+            const uid = cred.user.uid;
+            await setDoc(doc(firestore, 'roles', uid), {
+                role: p.role, type: p.type, refId: String(p.refId), key: p.key, name: p.name || '',
+                admNo: p.type === 'student' ? String(p.refId) : '',
+                mustChange: !!mustChange, v, createdAt: new Date().toISOString()
+            });
+            // The old account (if any) loses its role, so it can no longer open anything.
+            const old = await getDocs(query(collection(firestore, 'roles'), where('key', '==', p.key)));
+            for (const d of old.docs) { if (d.id !== uid) await deleteDoc(d.ref); }
+            await setDoc(doc(firestore, 'accounts', p.key), { v });
+            await signOut(provAuth).catch(() => {});
+            return uid;
+        };
+
+        window.loadAccountKeys = async function() {
+            const qs = await getDocs(collection(firestore, 'accounts'));
+            window.authAccountKeys = new Set(qs.docs.map(d => d.id).filter(id => id !== '-setup'));
+            return window.authAccountKeys;
+        };
+
+        window.secureStatus = { running: false, msg: '' };
+
+        window.createMissingAccounts = async function() {
+            if (!window.currentUser || window.currentUser.role !== 'admin') return;
+            if (window.secureStatus.running) return;
+            const people = window.loginPeople();
+            const keys = new Set();
+            const dup = [];
+            people.forEach(p => { if (keys.has(p.key)) dup.push(p); keys.add(p.key); });
+            if (dup.length) {
+                alert('These login ids are used by more than one person. Change one of them first:\n\n' + dup.map(p => `${p.key} (${p.name})`).join('\n'));
+                return;
+            }
+            let have;
+            try { have = await window.loadAccountKeys(); } catch (e) { window.showToast('Could not read accounts. Check the internet and the database rules.', 'error'); return; }
+            const todo = people.filter(p => !have.has(p.key));
+            if (!todo.length) { window.showToast('Everyone already has a login account.'); window.renderApp(); return; }
+            if (!confirm(`Create login accounts for ${todo.length} people?\n\nParents get the password kkhm + admission no. (they must change it at first login). An Excel list of the new passwords will download at the end. Keep this page open until it finishes.`)) return;
+
+            window.secureStatus = { running: true, msg: '' };
+            const made = [];
+            let stoppedBy = '';
+            for (let i = 0; i < todo.length; i++) {
+                const p = todo[i];
+                window.secureStatus.msg = `Creating ${i + 1} of ${todo.length}: ${p.name}`;
+                const el = document.getElementById('secureProgress');
+                if (el) el.innerText = window.secureStatus.msg;
+                const fp = firstPasswordFor(p);
+                try {
+                    await window.provisionAccount(p, fp.pass, fp.mustChange);
+                    made.push({ p, pass: fp.pass });
+                    have.add(p.key);
+                } catch (ex) {
+                    stoppedBy = ex && ex.code === 'auth/too-many-requests'
+                        ? 'Firebase is limiting how many accounts can be made at once. Wait about an hour and press the button again; it continues from here.'
+                        : 'Stopped: ' + ((ex && (ex.code || ex.message)) || 'unknown error');
+                    break;
+                }
+            }
+            window.secureStatus = { running: false, msg: '' };
+            if (made.length && typeof XLSX !== 'undefined') {
+                const rows = [['Name', 'Type', 'Login (username / admission no.)', 'First password', 'Must change at first login']];
+                made.forEach(m => rows.push([m.p.name, m.p.type, m.p.key, m.pass, m.p.type === 'student' ? 'Yes' : 'No']));
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), 'New logins');
+                window._xlsxDownload(wb, 'KKHM_New_Logins_' + window.foToday() + '.xlsx');
+            }
+            alert(`${made.length} accounts created.` + (stoppedBy ? '\n\n' + stoppedBy : ''));
+            window.renderApp();
+        };
+
+        window.finishSecureSetup = async function() {
+            if (!window.authRole || window.authRole.role !== 'admin') {
+                alert('Log in with the admin login account (not the old login) to finish the setup.');
+                return;
+            }
+            let have;
+            try { have = await window.loadAccountKeys(); } catch (e) { window.showToast('Could not read accounts.', 'error'); return; }
+            const missing = window.loginPeople().filter(p => !have.has(p.key));
+            if (missing.length) { alert(`${missing.length} people still have no login account. Press "Create missing accounts" first.`); return; }
+            if (!confirm('Finish the setup?\n\n• All stored passwords are removed from the database.\n• The old login stops working; everyone uses the new accounts.\n\nAfter this, publish the final database rules (see SECURITY-SETUP.md).')) return;
+            (db.students || []).forEach(s => { delete s.password; });
+            (db.teachers || []).forEach(t => { delete t.password; });
+            ((db.settings && db.settings.staffAccounts) || []).forEach(s => { delete s.password; });
+            db.settings.secureLogin = true;
+            window.saveDB();
+            try {
+                await setDoc(doc(firestore, 'accounts', '-setup'), { done: true, at: new Date().toISOString() });
+                localStorage.setItem('kkhm_secure_done', '1');
+                alert('Done. Now publish the final rules in Firebase (Step 4 in SECURITY-SETUP.md).');
+            } catch (e) {
+                alert('Passwords were removed, but the setup flag could not be saved. Press the button again.');
+            }
+            window.renderApp();
+        };
+
+        // Users page: a panel at the top, and new password actions that work on the login accounts.
+        window.renderSecurePanel = function() {
+            if (!window.currentUser || window.currentUser.role !== 'admin') return '';
+            const people = window.loginPeople();
+            const have = window.authAccountKeys;
+            const missing = have ? people.filter(p => !have.has(p.key)).length : null;
+            const done = !!(db.settings && db.settings.secureLogin);
+            if (!have && !window._loadingAccountKeys) {
+                window._loadingAccountKeys = true;
+                window.loadAccountKeys().then(() => { if (window.currentTab === 'users') window.renderApp(); }).catch(() => {}).finally(() => { window._loadingAccountKeys = false; });
+            }
+            return `
+                <div class="bg-white border ${done ? 'border-emerald-200' : 'border-amber-300'} rounded-2xl p-5 shadow-sm space-y-3">
+                    <div class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                        <div>
+                            <h3 class="font-black text-slate-800"><i class="fas fa-lock ${done ? 'text-emerald-600' : 'text-amber-600'} mr-2"></i>Secure login ${done ? '— active' : '— setup'}</h3>
+                            <p class="text-xs text-slate-500 mt-1">${done
+                                ? 'Passwords are kept by Firebase, not in the database. Use Change / Reset below to give someone a new password.'
+                                : 'Step 2: create a login account for everyone. Step 3: when all are made and tested, finish the setup.'}</p>
+                            <p class="text-xs font-bold mt-1 ${missing ? 'text-amber-700' : 'text-emerald-700'}">${missing === null ? 'Checking accounts…' : (missing ? missing + ' people have no login account yet' : 'Everyone has a login account')}${window.authRole ? '' : ' • You are using the old login'}</p>
+                            <p id="secureProgress" class="text-xs text-indigo-700 font-bold">${window.secureStatus.msg}</p>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            ${missing ? `<button onclick="window.createMissingAccounts()" class="bg-[#064e3b] hover:bg-emerald-900 text-white font-bold px-4 py-2.5 rounded-xl text-xs shadow cursor-pointer"><i class="fas fa-user-plus mr-1"></i>Create missing accounts (${missing})</button>` : ''}
+                            ${!done && missing === 0 ? `<button onclick="window.finishSecureSetup()" class="bg-amber-600 hover:bg-amber-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs shadow cursor-pointer"><i class="fas fa-flag-checkered mr-1"></i>Finish setup</button>` : ''}
+                        </div>
+                    </div>
+                </div>`;
+        };
+
+        const legacyRenderUserManager = window.renderUserManager;
+        window.renderUserManager = function() {
+            const html = legacyRenderUserManager();
+            if (!window.currentUser || window.currentUser.role !== 'admin') return html;
+            return html.replace('<!-- Statistics Cards -->', window.renderSecurePanel() + '\n<!-- Statistics Cards -->');
+        };
+
+        function personFor(type, id) {
+            return window.loginPeople().find(p => p.type === type && String(p.refId) === String(id))
+                || (type === 'student' ? null : null);
+        }
+
+        const legacySaveUserPasswordChange = window.saveUserPasswordChange;
+        window.saveUserPasswordChange = async function(e) {
+            const secure = !!(db.settings && db.settings.secureLogin);
+            const type = document.getElementById('editPassUserType').value;
+            const id = document.getElementById('editPassUserId').value;
+            const newPass = document.getElementById('editPassNewVal').value.trim();
+            const p = personFor(type, id);
+            const hasAccount = p && window.authAccountKeys && window.authAccountKeys.has(p.key);
+            if (!secure && !hasAccount) return legacySaveUserPasswordChange(e);
+            e.preventDefault();
+            if (!window.authRole || window.authRole.role !== 'admin') { window.showToast('Log in with the admin login account to change passwords.', 'error'); return; }
+            if (newPass.length < 6) { window.showToast('At least 6 characters.', 'error'); return; }
+            if (!p) { window.showToast('User not found!', 'error'); return; }
+            try {
+                await window.provisionAccount(p, newPass, false);
+                if (!secure) legacySaveUserPasswordChange(e);   // keep the old login in step during the change-over
+                else { window.closeEditUserPasswordModal(); window.showToast(`Password updated for ${p.name}.`); }
+            } catch (ex) {
+                window.showToast('Could not change: ' + ((ex && ex.code) || 'error'), 'error');
+            }
+        };
+
+        const legacyResetUserPassword = window.resetUserPasswordToDefault;
+        window.resetUserPasswordToDefault = async function(type, id) {
+            const secure = !!(db.settings && db.settings.secureLogin);
+            const p = personFor(type, id);
+            const hasAccount = p && window.authAccountKeys && window.authAccountKeys.has(p.key);
+            if (!secure && !hasAccount) return legacyResetUserPassword(type, id);
+            if (!window.authRole || window.authRole.role !== 'admin') { window.showToast('Log in with the admin login account to reset passwords.', 'error'); return; }
+            if (!p) return;
+            const isStudent = p.type === 'student';
+            const pass = isStudent ? window.defaultPasswordFor(p) : window.randomPassword();
+            if (!confirm(`Reset the password of "${p.name}"?` + (isStudent ? `\nNew password: ${pass} (must be changed at login).` : '\nA new random password will be made and shown to you.'))) return;
+            try {
+                await window.provisionAccount(p, pass, isStudent);
+                if (isStudent) window.showToast(`Password reset to ${pass} for ${p.name}.`);
+                else alert(`New password for ${p.name} (login: ${p.key}):\n\n${pass}\n\nWrite it down now; it is not shown again.`);
+            } catch (ex) {
+                window.showToast('Could not reset: ' + ((ex && ex.code) || 'error'), 'error');
+            }
+        };
+
+        const legacySaveNewStaff = window.saveNewStaffAccount;
+        window.saveNewStaffAccount = async function(e) {
+            const pass = document.getElementById('newStaffPassword').value.trim();
+            if (window.authRole && pass.length < 6) { e.preventDefault(); window.showToast('Password: at least 6 characters.', 'error'); return; }
+            const before = ((db.settings && db.settings.staffAccounts) || []).length;
+            legacySaveNewStaff(e);
+            const list = (db.settings && db.settings.staffAccounts) || [];
+            if (!window.authRole || list.length === before) return;
+            const s = list[list.length - 1];
+            try {
+                await window.provisionAccount({ type: 'staff', role: s.role, refId: s.id, key: window.authKey(s.username), name: s.name }, pass, false);
+                if (db.settings.secureLogin) { delete s.password; window.saveDB(); }
+                window.showToast(`Login account created for ${s.name}.`);
+            } catch (ex) {
+                window.showToast('Staff saved, but the login account failed. Use "Create missing accounts".', 'error');
+            }
+        };
+
+        const legacyDeleteStaff = window.deleteCustomStaffAccount;
+        window.deleteCustomStaffAccount = async function(id) {
+            const s = ((db.settings && db.settings.staffAccounts) || []).find(x => x.id === id);
+            const key = s ? window.authKey(s.username || s.id) : '';
+            legacyDeleteStaff(id);
+            const still = ((db.settings && db.settings.staffAccounts) || []).some(x => x.id === id);
+            if (!key || still || !window.authRole) return;
+            try {
+                const old = await getDocs(query(collection(firestore, 'roles'), where('key', '==', key)));
+                for (const d of old.docs) await deleteDoc(d.ref);
+                await deleteDoc(doc(firestore, 'accounts', key));
+            } catch (e) {}
+        };
+
+        // ---------- Start-up ----------
+        window.secureBoot = async function() {
+            const fbUser = await new Promise(res => {
+                const stop = onAuthStateChanged(auth, u => { stop(); res(u); });
+            });
+            if (fbUser) {
+                // Show the last copy at once, then the live one.
+                try {
+                    const c = localStorage.getItem('kkhm_erp_cached_database');
+                    if (c) { db = JSON.parse(c); normalizeDB(); initBranding(); }
+                } catch (e) {}
+                const ok = await window.startAuthSession(fbUser, true);
+                normalizeDB();
+                initBranding();
+                if (window.initPWA) window.initPWA();
+                if (ok) return;
+            }
+            const setup = await window.getSetupState();
+            if (setup.done) {
+                // Old sessions saved on this phone no longer count.
+                localStorage.removeItem('kkhm_erp_user');
+                window.currentUser = null;
+                showLoginScreen();
+                normalizeDB();
+                initBranding();
+                if (window.initPWA) window.initPWA();
+                return;
+            }
+            loadDatabase();   // the old start-up, during the change-over
+        };
+
+        // Stored passwords are gone after setup, so the old export can no longer list them.
+        const legacyExportCredentials = window.exportCredentialsExcel;
+        window.exportCredentialsExcel = function() {
+            if (db.settings && db.settings.secureLogin) {
+                alert('Passwords are no longer stored, so they cannot be exported. Use Reset to give someone a new password (parents: kkhm + admission no.).');
+                return;
+            }
+            return legacyExportCredentials();
+        };
+
         // Start App
-        loadDatabase();
+        window.secureBoot();
     </script>
 </body>
 </html>
