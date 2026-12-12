@@ -6013,17 +6013,26 @@
             const years = window.exYears();
             const stream = ex ? ex.stream : 'wafy';
             const others = (db.exams || []).filter(e => !ex || e.id !== ex.id);
+            const canMove = !ex || !window.exHasMarks(ex);
             return `
             <form onsubmit="window.${ex ? 'saveEditedExam' : 'saveExam'}(event)" class="bg-white p-5 sm:p-6 rounded-xl border shadow-sm space-y-5">
                 ${ex ? `<input type="hidden" id="eExId" value="${ex.id}">` : ''}
+                ${ex && !canMove ? `<p class="text-[11px] font-bold text-slate-500 bg-slate-50 border rounded-lg p-2"><i class="fas fa-lock mr-1"></i>Year and class cannot be changed because marks are already entered for this exam.</p>` : ''}
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div><label class="text-xs font-bold text-slate-500">Academic Year (അക്കാദമിക് വർഷം)</label>
-                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold">${exE(ex.academicYear)}</div>` :
-                        `<select required id="cExYear" onchange="window.exFormRefresh('c', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">${years.map(y => `<option value="${exE(y)}" ${y === cur ? 'selected' : ''}>${exE(y)}${y === cur ? ' (Current)' : ''}</option>`).join('')}</select>`}
+                        ${!canMove ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold">${exE(ex.academicYear)}</div>` :
+                        `<select required id="${p}ExYear" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">${years.map(y => `<option value="${exE(y)}" ${y === (ex ? ex.academicYear : cur) ? 'selected' : ''}>${exE(y)}${y === cur ? ' (Current)' : ''}</option>`).join('')}</select>`}
                     </div>
                     <div><label class="text-xs font-bold text-slate-500">Class (ക്ലാസ്)</label>
-                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold" id="eExClassName" data-cls="${exE(ex.class)}">${exE(ex.class)}</div>` :
-                        `<select required id="cExClass" onchange="window.exFormRefresh('c', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>`}
+                        ${!canMove ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold" id="eExClassName" data-cls="${exE(ex.class)}">${exE(ex.class)}</div>` :
+                        `<select id="${p}ExClass" onchange="window.exFormRefresh('${p}', true)" data-init="${ex ? exE(ex.class) : ''}" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>
+                        <div id="${p}ExPast" class="hidden space-y-2">
+                            <input id="${p}ExClassFree" list="exClassNames" value="${ex ? exE(ex.class) : ''}" oninput="window.exAutoName('${p}')" onchange="window.exFormRefresh('${p}')" placeholder="Class name in that year, e.g. Plus One CS + Wafy" class="w-full border p-3 rounded-lg text-sm bg-amber-50 font-bold">
+                            <datalist id="exClassNames">${window.exKnownClassNames().map(c => `<option value="${exE(c)}"></option>`).join('')}</datalist>
+                            <label class="text-[11px] font-bold text-amber-800 block">Students — take them from today's class:</label>
+                            <select id="${p}ExFromCls" onchange="window.exFormRefresh('${p}')" class="w-full border p-2 rounded-lg text-sm bg-amber-50 font-bold"><option value="">-- Select today's class --</option>${window.exClassesForYear(cur).map(c => `<option value="${exE(c)}">${exE(c)}</option>`).join('')}</select>
+                            <p class="text-[10px] text-slate-500">No class list is saved for this year (that promotion was not done in this app). Type the class name the students had then, and pick the class they are in now.</p>
+                        </div>`}
                     </div>
                     <div><label class="text-xs font-bold text-slate-500">Category (വിഭാഗം)</label>
                         <select required id="${p}ExStream" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">
@@ -6062,17 +6071,50 @@
                 </div>
             </form>`;
         };
-        window.exFormClass = p => p === 'c' ? (document.getElementById('cExClass') || {}).value : ((document.getElementById('eExClassName') || { dataset: {} }).dataset.cls);
-        window.exFormYear = p => p === 'c' ? (document.getElementById('cExYear') || {}).value : ((db.exams.find(e => e.id === (document.getElementById('eExId') || {}).value) || {}).academicYear);
+        window.exHasMarks = ex => Object.values(ex.marks || {}).some(row => row && Object.keys(row).length);
+        window.exKnownClassNames = function() {
+            const set = new Set(Object.keys((db.settings && db.settings.classFees) || {}));
+            (db.students || []).forEach(s => { if (s.class && !/^Alumni/.test(s.class)) set.add(s.class); });
+            (db.exams || []).forEach(e => e.class && set.add(e.class));
+            return [...set].sort();
+        };
+        const exEl = id => document.getElementById(id);
+        // "Past year" mode: no class list saved for that year → typed class name + today's class for the students
+        window.exFormPast = p => { const el = exEl(p + 'ExPast'); return !!el && !el.classList.contains('hidden'); };
+        window.exFormClass = p => {
+            if (exEl(p + 'ExClass')) return window.exFormPast(p) ? (exEl(p + 'ExClassFree').value || '').trim() : exEl(p + 'ExClass').value;
+            return (exEl('eExClassName') || { dataset: {} }).dataset.cls;
+        };
+        window.exFormYear = p => exEl(p + 'ExYear') ? exEl(p + 'ExYear').value : ((db.exams.find(e => e.id === (exEl('eExId') || {}).value) || {}).academicYear);
+        window.exFormExam = p => p === 'e' ? db.exams.find(e => e.id === (exEl('eExId') || {}).value) : null;
+        // The students the form will link: that year's class list, or (past-year mode) today's class
+        window.exFormStudents = function(p) {
+            const cls = window.exFormClass(p), year = window.exFormYear(p);
+            if (window.exFormPast(p)) {
+                const from = exEl(p + 'ExFromCls').value;
+                return from ? window.exClassStudentsForYear(from, db.settings.currentAcademicYear) : [];
+            }
+            return cls ? window.exClassStudentsForYear(cls, year) : [];
+        };
+        // Has the year/class (and so the student list) been changed in the edit form?
+        window.exFormMoved = function(p) {
+            const ex = window.exFormExam(p);
+            if (!ex || !exEl(p + 'ExYear')) return false;
+            return window.exFormYear(p) !== ex.academicYear || window.exFormClass(p) !== ex.class || (window.exFormPast(p) && !!exEl(p + 'ExFromCls').value);
+        };
         window.exFormRefresh = function(p, changed) {
             const streamEl = document.getElementById(p + 'ExStream'); if (!streamEl) return;
             const stream = streamEl.value;
-            if (p === 'c') {
-                const yEl = document.getElementById('cExYear'), cEl = document.getElementById('cExClass');
-                const prevCls = cEl.value;
+            const yEl = exEl(p + 'ExYear'), cEl = exEl(p + 'ExClass');
+            if (yEl && cEl) {
+                const prevCls = cEl.value || cEl.dataset.init;
                 const classes = window.exClassesForYear(yEl.value);
                 cEl.innerHTML = '<option value="">--Select class--</option>' + classes.map(c => `<option value="${exE(c)}">${exE(c)}</option>`).join('');
                 if (classes.includes(prevCls)) cEl.value = prevCls;
+                cEl.dataset.init = '';
+                const past = !classes.length;
+                cEl.classList.toggle('hidden', past);
+                exEl(p + 'ExPast').classList.toggle('hidden', !past);
             }
             const cls = window.exFormClass(p), year = window.exFormYear(p);
             const typeEl = document.getElementById(p + 'ExType');
@@ -6206,10 +6248,14 @@
             const cls = window.exFormClass(p), year = window.exFormYear(p);
             const ex = p === 'e' ? db.exams.find(e => e.id === document.getElementById('eExId').value) : null;
             if (!cls) { box.innerHTML = '<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3">Select a class.</div>'; return; }
-            const n = ex ? (ex.roster || []).length : window.exClassStudentsForYear(cls, year).length;
-            box.innerHTML = (ex
+            const moved = window.exFormMoved(p);
+            const n = ex && !moved ? (ex.roster || []).length : window.exFormStudents(p).length;
+            if (window.exFormPast(p) && !exEl(p + 'ExFromCls').value && (!ex || moved)) {
+                box.innerHTML = '<div class="text-xs font-bold bg-amber-50 border border-amber-200 rounded-lg p-3">Pick today\'s class of these students (under Class).</div>'; return;
+            }
+            box.innerHTML = (ex && !moved
                 ? `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"><span>${n} students are linked to this exam.</span><button type="button" onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg text-indigo-700"><i class="fas fa-user-plus mr-1"></i>Add students who joined ${exE(ex.class)} later</button></div>`
-                : `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3"><i class="fas fa-users text-indigo-600 mr-1"></i>All ${n} students of <b>${exE(cls)}</b> in <b>${exE(year)}</b> will be linked to this exam. Their marks stay with them even after promotion.</div>`)
+                : `<div class="text-xs font-bold ${moved ? 'bg-amber-50 border-amber-300' : 'bg-slate-50'} border rounded-lg p-3"><i class="fas fa-users text-indigo-600 mr-1"></i>${moved ? 'The student list will be replaced: ' : ''}All ${n} students of <b>${exE(cls)}</b> in <b>${exE(year)}</b>${window.exFormPast(p) ? ` (today's ${exE(exEl(p + 'ExFromCls').value)})` : ''} will be linked to this exam. Their marks stay with them even after promotion.</div>`)
                 + (stream === 'wafy' ? `<div id="${p}ExOff" class="mt-4"></div>` : '');
             if (stream === 'wafy') window.exRenderOffPicker(p, false, keep);
         };
@@ -6228,8 +6274,8 @@
             const rows = [...document.querySelectorAll('#' + p + 'SubjRows .subj-row')].map(r => ({ kind: r.querySelector('.s-kind').value, name: r.querySelector('.s-name').value.trim() })).filter(s => s.name);
             const offs = rows.filter(s => s.kind === 'off').map(s => s.name), cores = rows.filter(s => s.kind !== 'off').map(s => s.name);
             const prev = fresh ? null : (keep || window.exOffState(p));
-            let stds = window.exClassStudentsForYear(cls, year);
-            if (ex) window.exRosterStudents(ex).forEach(s => { if (!stds.some(x => exAdm(x.admNo) === exAdm(s.admNo))) stds.push(s); });
+            let stds = window.exFormStudents(p);
+            if (ex && !window.exFormMoved(p)) window.exRosterStudents(ex).forEach(s => { if (!stds.some(x => exAdm(x.admNo) === exAdm(s.admNo))) stds.push(s); });
             stds = stds.slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
             const stateOf = s => {
                 const a = exAdm(s.admNo);
@@ -6277,15 +6323,15 @@
         };
         window.saveExam = function(e) {
             e.preventDefault();
-            const year = document.getElementById('cExYear').value;
-            const cls = document.getElementById('cExClass').value;
+            const year = window.exFormYear('c');
+            const cls = window.exFormClass('c');
             if (!cls) return alert('Select a class.');
             const { subs, err } = window.exReadSubjects('c');
             if (err) return alert(err);
             const stream = document.getElementById('cExStream').value;
             const type = document.getElementById('cExType').value;
-            const roster = window.exClassStudentsForYear(cls, year).map(s => exAdm(s.admNo));
-            if (!roster.length) return alert('No students found in this class for ' + year + '.');
+            const roster = window.exFormStudents('c').map(s => exAdm(s.admNo));
+            if (!roster.length) return alert(window.exFormPast('c') ? 'Pick today\'s class of these students.' : 'No students found in this class for ' + year + '.');
             let offCourse = {};
             if (stream === 'wafy') {
                 const r = window.exReadOffCourse('c', subs);
@@ -6345,12 +6391,24 @@
                     if (has) return alert(`CE marks are already entered for "${s.name}", so CE cannot be switched off for it. (CE മാർക്കുകൾ ചേർത്തതിനാൽ മാറ്റാൻ കഴിയില്ല)`);
                 }
             }
+            // Year / class changed (only allowed while there are no marks): new student list
+            let moveTo = null;
+            if (window.exFormMoved('e')) {
+                if (window.exHasMarks(ex)) return alert('Marks are already entered, so the year and class cannot be changed.');
+                const mCls = window.exFormClass('e'), mYear = window.exFormYear('e');
+                if (!mCls) return alert('Enter the class.');
+                const mRoster = window.exFormStudents('e').map(s => exAdm(s.admNo));
+                if (!mRoster.length) return alert(window.exFormPast('e') ? 'Pick today\'s class of these students.' : 'No students found in this class for ' + mYear + '.');
+                if (!confirm(`Move "${ex.name}" to ${mCls} (${mYear})?\nIts student list becomes these ${mRoster.length} students.`)) return;
+                moveTo = { cls: mCls, year: mYear, roster: mRoster };
+            }
             let offCourse = {};
             if (stream === 'wafy') {
                 const r = window.exReadOffCourse('e', subs);
                 if (r.err) return alert(r.err);
                 offCourse = r.off;
-                window.exRememberOffCourse(ex.class, ex.academicYear, offCourse);
+                if (moveTo) Object.keys(offCourse).forEach(a => { if (!moveTo.roster.includes(a)) delete offCourse[a]; });
+                window.exRememberOffCourse(moveTo ? moveTo.cls : ex.class, moveTo ? moveTo.year : ex.academicYear, offCourse);
             }
             const removed = ex.subjects.filter(s => !subs.some(n => n.name === s.name) && !renames[s.name]);
             const removedWithMarks = removed.filter(s => Object.values(ex.marks || {}).some(row => row && row[s.name] !== undefined));
@@ -6372,6 +6430,7 @@
             ex.subjects = subs;
             ex.hasCE = subs.some(s => s.ce);
             ex.offCourse = offCourse;
+            if (moveTo) { ex.academicYear = moveTo.year; ex.class = moveTo.cls; ex.roster = moveTo.roster; window.exFilter.year = moveTo.year; window.exFilter.cls = ''; }
             delete ex.needsReview;
             window.saveDB();
             window.exCloseModal();
