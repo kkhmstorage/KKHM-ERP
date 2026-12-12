@@ -130,6 +130,7 @@
                 <div><label class="block text-sm font-bold text-slate-700 mb-1 ml-1">Password</label><div class="relative"><i class="fas fa-lock absolute left-4 top-1/2 -translate-y-1/2 text-slate-500"></i><input type="password" id="password" required class="w-full pl-11 pr-4 py-3.5 bg-white/80 border border-white/50 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#064e3b] focus:bg-white transition-all font-medium text-slate-800 shadow-inner" placeholder="••••••••"></div></div>
                 <button type="submit" class="w-full bg-[#064e3b] hover:bg-emerald-900 text-white font-bold py-4 rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 mt-2">Login Securely <i class="fas fa-arrow-right text-sm"></i></button>
             </form>
+            <div class="text-center mt-3"><button type="button" onclick="window.openForgotPassword()" class="text-xs font-bold text-emerald-900 hover:underline bg-white/70 px-3 py-1 rounded-full">Forgot password? (പാസ്‌വേഡ് മറന്നോ?)</button></div>
 
             <p id="loginError" class="text-rose-600 text-sm font-bold text-center mt-4 hidden bg-rose-100/90 border border-rose-200 py-2 rounded-lg shadow-sm">Invalid Credentials!</p>
         </div>
@@ -11439,7 +11440,7 @@
             try {
                 await window.provisionAccount(p, newPass, false);
                 if (!secure) legacySaveUserPasswordChange(e);   // keep the old login in step during the change-over
-                else { window.closeEditUserPasswordModal(); window.showToast(`Password updated for ${p.name}.`); }
+                else { window.closeEditUserPasswordModal(); window.showToast(`Password updated for ${p.name}.`); window.showPasswordCard({ title: 'Password changed', name: p.name, login: p.key, pass: newPass }); }
             } catch (ex) {
                 window.showToast('Could not change: ' + ((ex && ex.code) || 'error'), 'error');
             }
@@ -11459,7 +11460,7 @@
             try {
                 await window.provisionAccount(p, pass, isStudent);
                 if (isStudent) window.showToast(`Password reset to ${pass} for ${p.name}.`);
-                else alert(`New password for ${p.name} (login: ${p.key}):\n\n${pass}\n\nWrite it down now; it is not shown again.`);
+                else window.showPasswordCard({ title: 'New password', name: p.name, login: p.key, pass, confirmClose: true });
             } catch (ex) {
                 window.showToast('Could not reset: ' + ((ex && ex.code) || 'error'), 'error');
             }
@@ -11495,6 +11496,186 @@
                 for (const d of old.docs) await deleteDoc(d.ref);
                 await deleteDoc(doc(firestore, 'accounts', key));
             } catch (e) {}
+        };
+
+
+        // ---------- Show a new password once, with Copy (passwords are not stored, so this is the only time) ----------
+        window.showPasswordCard = function(o) {
+            // o: { title, name, login, pass, note, printable }
+            const old = document.getElementById('pwCardModal'); if (old) old.remove();
+            const e = window.escHTML;
+            const m = document.createElement('div');
+            m.id = 'pwCardModal';
+            m.className = 'fixed inset-0 bg-black/70 z-[60] flex items-center justify-center p-4 backdrop-blur-sm';
+            m.innerHTML = `
+                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+                    <div class="bg-[#064e3b] text-white p-4 font-black"><i class="fas fa-key mr-2 text-amber-300"></i>${e(o.title || 'New password')}</div>
+                    <div class="p-5 space-y-3">
+                        ${o.name ? `<p class="text-sm font-bold text-slate-700">${e(o.name)}</p>` : ''}
+                        <div class="grid grid-cols-[90px_1fr] gap-2 text-sm items-center">
+                            <span class="text-slate-500 font-bold">Username</span><code class="bg-slate-100 rounded-lg px-3 py-2 font-black select-all">${e(o.login)}</code>
+                            <span class="text-slate-500 font-bold">${o.passLabel || 'Password'}</span><code id="pwCardPass" class="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 font-black text-lg tracking-wider select-all break-all">${e(o.pass)}</code>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" id="pwCopyPass" class="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3 py-2.5 rounded-xl text-xs"><i class="fas fa-copy mr-1"></i>Copy ${o.passLabel || 'password'}</button>
+                            <button type="button" id="pwCopyAll" class="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-2.5 rounded-xl text-xs"><i class="fas fa-share-alt mr-1"></i>Copy login message</button>
+                            ${o.printable ? `<button type="button" id="pwPrint" class="flex-1 bg-slate-700 hover:bg-slate-800 text-white font-bold px-3 py-2.5 rounded-xl text-xs"><i class="fas fa-print mr-1"></i>Print</button>` : ''}
+                        </div>
+                        <p class="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2 font-bold">${e(o.note || 'Copy or write it down now. For safety the app does not keep passwords, so it cannot be shown again. If it is lost, use Reset to make a new one.')}<br>(സുരക്ഷയ്ക്കായി പാസ്‌വേഡ് സൂക്ഷിക്കുന്നില്ല — ഇപ്പോൾ തന്നെ കോപ്പി ചെയ്യുക / എഴുതി വെക്കുക.)</p>
+                        <button type="button" id="pwClose" class="w-full bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-2.5 rounded-xl text-sm">Done</button>
+                    </div>
+                </div>`;
+            document.body.appendChild(m);
+            const copy = async (text, btn) => {
+                try { await navigator.clipboard.writeText(text); }
+                catch (x) { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }
+                const h = btn.innerHTML; btn.innerHTML = '<i class="fas fa-check mr-1"></i>Copied'; setTimeout(() => { btn.innerHTML = h; }, 1500);
+            };
+            const site = location.origin + location.pathname;
+            const msg = `KKHM ERP login\n${o.name ? o.name + '\n' : ''}Username: ${o.login}\n${o.passLabel || 'Password'}: ${o.pass}\n${site}`;
+            m.querySelector('#pwCopyPass').onclick = ev => copy(o.pass, ev.currentTarget);
+            m.querySelector('#pwCopyAll').onclick = ev => copy(msg, ev.currentTarget);
+            m.querySelector('#pwClose').onclick = () => { if (!o.confirmClose || confirm('Have you copied or written it down? It will not be shown again.')) m.remove(); };
+            const pr = m.querySelector('#pwPrint');
+            if (pr) pr.onclick = () => window.openPrintWindow(`<div class="header"><h2 class="title">KKHM ISLAMIC & ARTS COLLEGE</h2><p class="subtitle">ERP — ${e(o.title)}</p></div>
+                <table style="margin-top:20px;font-size:16px;"><tr><td><b>Username</b></td><td style="font-family:monospace;font-size:20px;">${e(o.login)}</td></tr><tr><td><b>${e(o.passLabel || 'Password')}</b></td><td style="font-family:monospace;font-size:22px;letter-spacing:2px;">${e(o.pass)}</td></tr><tr><td><b>Made on</b></td><td>${new Date().toLocaleString('en-IN')}</td></tr></table>
+                <p style="margin-top:20px;">${e(o.printNote || '')}</p>`, o.title || 'Password');
+        };
+
+        // ---------- Admin recovery key ----------
+        // A second admin login (username "admin-recovery") whose password is a long key that the office prints
+        // and keeps in a safe place. If the admin password is forgotten, log in with it and set a new admin password.
+        // Works on the free Firebase plan: it is an ordinary login account, made with the same code as everyone else's.
+        const RECOVERY_KEY = 'admin-recovery';
+        window.makeRecoveryKey = function() {
+            const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+            const a = new Uint32Array(16);
+            crypto.getRandomValues(a);
+            const s = Array.from(a, n => chars[n % chars.length]).join('');
+            return s.match(/.{4}/g).join('-');
+        };
+        window.createRecoveryKey = async function() {
+            if (!window.authRole || window.authRole.role !== 'admin') return window.showToast('Log in with the admin login account first.', 'error');
+            const had = window.authAccountKeys && window.authAccountKeys.has(RECOVERY_KEY);
+            if (!confirm(had ? 'Make a NEW recovery key? The old printed key will stop working.' : 'Make an admin recovery key now? You will print it and keep it in a safe place.')) return;
+            const key = window.makeRecoveryKey();
+            try {
+                await window.provisionAccount({ type: 'staff', role: 'admin', refId: RECOVERY_KEY, key: RECOVERY_KEY, name: 'Admin Recovery' }, key, false);
+                if (window.authAccountKeys) window.authAccountKeys.add(RECOVERY_KEY);
+                window.showPasswordCard({
+                    title: 'Admin Recovery Key', login: RECOVERY_KEY, pass: key, passLabel: 'Recovery key', printable: true, confirmClose: true,
+                    note: 'Print this and keep it locked away (e.g. in the office safe). Anyone with this key can open the ERP as admin. Use it only when the admin password is forgotten.',
+                    printNote: 'If the admin password is forgotten: open the ERP, type the username and recovery key above in the login box, then set a new admin password. Keep this paper in a safe place.'
+                });
+                if (window.currentTab === 'users') window.renderApp();
+            } catch (ex) {
+                window.showToast('Could not make the recovery key: ' + ((ex && ex.code) || 'error'), 'error');
+            }
+        };
+
+        // Signed in with the recovery key → ask for a new admin password straight away.
+        window.openRecoveryReset = function() {
+            const admins = window.loginPeople().filter(p => p.type === 'staff' && p.role === 'admin' && p.key !== RECOVERY_KEY);
+            const old = document.getElementById('recoveryModal'); if (old) old.remove();
+            const m = document.createElement('div');
+            m.id = 'recoveryModal';
+            m.className = 'fixed inset-0 bg-black/75 z-[55] flex items-center justify-center p-4 backdrop-blur-sm';
+            m.innerHTML = `
+                <form class="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden" onsubmit="window.saveRecoveryReset(event)">
+                    <div class="bg-amber-500 text-white p-4 font-black"><i class="fas fa-life-ring mr-2"></i>Set a new admin password</div>
+                    <div class="p-5 space-y-3">
+                        <p class="text-xs text-slate-600">You opened the ERP with the recovery key. Choose a new password for the admin login. (പുതിയ അഡ്മിൻ പാസ്‌വേഡ് സെറ്റ് ചെയ്യുക)</p>
+                        <div><label class="text-xs font-bold text-slate-500">Admin account</label>
+                            <select id="recAdmin" class="w-full border p-3 rounded-lg font-bold">${admins.map(p => `<option value="${window.escHTML(p.refId)}">${window.escHTML(p.name)} (${window.escHTML(p.key)})</option>`).join('')}</select></div>
+                        <div><label class="text-xs font-bold text-slate-500">New password (at least 8 characters)</label>
+                            <input id="recPass1" type="password" required minlength="8" autocomplete="new-password" class="w-full border p-3 rounded-lg"></div>
+                        <div><label class="text-xs font-bold text-slate-500">Type it again</label>
+                            <input id="recPass2" type="password" required minlength="8" autocomplete="new-password" class="w-full border p-3 rounded-lg"></div>
+                        <label class="flex items-center gap-2 text-xs font-bold text-slate-600"><input type="checkbox" onchange="document.getElementById('recPass1').type=document.getElementById('recPass2').type=this.checked?'text':'password'"> Show password</label>
+                        <p id="recErr" class="hidden text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2"></p>
+                        <div class="flex gap-2">
+                            <button type="button" onclick="window.logout()" class="flex-1 bg-slate-200 font-bold py-3 rounded-xl text-sm">Log out</button>
+                            <button type="submit" class="flex-1 bg-[#064e3b] text-white font-bold py-3 rounded-xl text-sm">Save new password</button>
+                        </div>
+                    </div>
+                </form>`;
+            document.body.appendChild(m);
+            if (!admins.length) { const er = m.querySelector('#recErr'); er.textContent = 'No admin account found in Users & Passwords.'; er.classList.remove('hidden'); }
+        };
+        window.saveRecoveryReset = async function(ev) {
+            ev.preventDefault();
+            const er = document.getElementById('recErr');
+            const show = t => { er.textContent = t; er.classList.remove('hidden'); };
+            const p1 = document.getElementById('recPass1').value, p2 = document.getElementById('recPass2').value;
+            if (p1.length < 8) return show('At least 8 characters.');
+            if (p1 !== p2) return show('The two passwords are not the same.');
+            const p = window.loginPeople().find(x => x.type === 'staff' && String(x.refId) === document.getElementById('recAdmin').value);
+            if (!p) return show('Admin account not found.');
+            const btn = ev.target.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving…';
+            try {
+                await window.provisionAccount(p, p1, false);
+                document.getElementById('recoveryModal').remove();
+                alert(`Admin password changed for "${p.key}".\n\nYou will now be logged out. Log in again with username "${p.key}" and the new password.\n\nKeep the recovery key paper safe — it still works for next time.`);
+                window.logout();
+            } catch (ex) {
+                btn.disabled = false; btn.textContent = 'Save new password';
+                show('Could not change: ' + ((ex && ex.code) || 'error'));
+            }
+        };
+
+        // Forgot password? (login screen)
+        window.openForgotPassword = function() {
+            const old = document.getElementById('forgotModal'); if (old) old.remove();
+            const m = document.createElement('div');
+            m.id = 'forgotModal';
+            m.className = 'fixed inset-0 bg-black/70 z-[70] flex items-center justify-center p-4 backdrop-blur-sm';
+            m.innerHTML = `
+                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+                    <div class="bg-[#064e3b] text-white p-4 font-black"><i class="fas fa-question-circle mr-2"></i>Forgot password? (പാസ്‌വേഡ് മറന്നോ?)</div>
+                    <div class="p-5 space-y-3 text-sm text-slate-700">
+                        <div class="bg-slate-50 border rounded-xl p-3"><b>Parents, teachers, staff:</b> ask the college office. The admin can give you a new password from <i>Users & Passwords → Reset</i>.<br><span class="text-xs text-slate-500">രക്ഷിതാക്കൾ / അധ്യാപകർ: ഓഫീസുമായി ബന്ധപ്പെടുക.</span></div>
+                        <div class="bg-amber-50 border border-amber-200 rounded-xl p-3"><b>Admin:</b> take out the printed <b>Admin Recovery Key</b>. In the login box type username <code class="bg-white px-1 rounded font-black">admin-recovery</code> and the recovery key as the password. The app will then ask for a new admin password.<br><span class="text-xs text-slate-600">അഡ്മിൻ: പ്രിന്റ് ചെയ്തു വെച്ച Recovery Key ഉപയോഗിച്ച് ലോഗിൻ ചെയ്താൽ പുതിയ പാസ്‌വേഡ് സെറ്റ് ചെയ്യാം.</span></div>
+                        <button type="button" onclick="document.getElementById('username').value='admin-recovery'; document.getElementById('forgotModal').remove(); document.getElementById('password').focus();" class="w-full bg-amber-500 hover:bg-amber-600 text-white font-bold py-2.5 rounded-xl text-sm">I have the recovery key</button>
+                        <button type="button" onclick="document.getElementById('forgotModal').remove()" class="w-full bg-slate-200 font-bold py-2.5 rounded-xl text-sm">Close</button>
+                    </div>
+                </div>`;
+            document.body.appendChild(m);
+        };
+
+        // The recovery key is typed in capitals with dashes; accept small letters and spaces too.
+        const coreHandleLoginForRecovery = window.handleLogin;
+        window.handleLogin = function(e) {
+            const u = document.getElementById('username'), p = document.getElementById('password');
+            if (u && p && window.authKey(u.value) === RECOVERY_KEY) {
+                const raw = p.value.replace(/[\s-]/g, '').toUpperCase();
+                if (raw.length === 16) p.value = raw.match(/.{4}/g).join('-');
+            }
+            return coreHandleLoginForRecovery(e);
+        };
+
+        const coreStartAuthSession = window.startAuthSession;
+        window.startAuthSession = async function(...args) {
+            const ok = await coreStartAuthSession.apply(this, args);
+            if (ok && window.authRole && window.authRole.key === RECOVERY_KEY) window.openRecoveryReset();
+            return ok;
+        };
+
+        // Recovery key card in Users & Passwords
+        const coreRenderSecurePanel = window.renderSecurePanel;
+        window.renderSecurePanel = function() {
+            const html = coreRenderSecurePanel();
+            if (!html) return html;
+            const have = window.authAccountKeys;
+            const has = have ? have.has(RECOVERY_KEY) : null;
+            const usingRecovery = window.authRole && window.authRole.key === RECOVERY_KEY;
+            return html + `
+                <div class="bg-white border ${has ? 'border-emerald-200' : 'border-rose-300'} rounded-2xl p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div>
+                        <h3 class="font-black text-slate-800"><i class="fas fa-life-ring ${has ? 'text-emerald-600' : 'text-rose-600'} mr-2"></i>Admin Recovery Key ${has === null ? '' : (has ? '— ready' : '— not made yet')}</h3>
+                        <p class="text-xs text-slate-500 mt-1">If the admin password is forgotten, log in with username <b>admin-recovery</b> and this key, then set a new admin password. Print it once and keep it in a safe place. (അഡ്മിൻ പാസ്‌വേഡ് മറന്നാൽ ഉപയോഗിക്കാനുള്ള താക്കോൽ)</p>
+                    </div>
+                    ${usingRecovery ? '' : `<button onclick="window.createRecoveryKey()" class="${has ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border' : 'bg-rose-600 hover:bg-rose-700 text-white'} font-bold px-4 py-2.5 rounded-xl text-xs shadow cursor-pointer whitespace-nowrap"><i class="fas fa-key mr-1"></i>${has ? 'Make a new key' : 'Make recovery key'}</button>`}
+                </div>`;
         };
 
         // ---------- Start-up ----------
