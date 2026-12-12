@@ -374,33 +374,7 @@
         </div>
     </div>
     
-    <!-- Edit Exam Modal -->
-    <div id="editExamModal" class="fixed inset-0 bg-black/60 z-50 hidden items-center justify-center p-4 backdrop-blur-sm">
-        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div class="bg-amber-500 p-4 flex justify-between items-center text-white flex-shrink-0">
-                <h3 class="font-bold text-lg"><i class="fas fa-edit mr-2"></i>Edit Exam Details</h3>
-                <button type="button" onclick="document.getElementById('editExamModal').classList.add('hidden'); document.getElementById('editExamModal').classList.remove('flex');" class="text-xl hover:text-amber-200 transition">&times;</button>
-            </div>
-            <form onsubmit="window.saveEditedExam(event)" class="p-6 overflow-y-auto space-y-4 bg-slate-50">
-                <input type="hidden" id="eExId">
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div><label class="text-xs font-bold text-slate-500">Exam Name</label><input required id="eExName" class="w-full border p-3 rounded-lg text-sm bg-white"></div>
-                    <div><label class="text-xs font-bold text-slate-500">Target Class</label><select required id="eExClassSelect" class="w-full border p-3 rounded-lg text-sm bg-white"></select></div>
-                </div>
-                <div class="border p-5 rounded-xl bg-white shadow-sm">
-                    <div class="flex justify-between items-center mb-4 border-b pb-2">
-                        <h5 class="font-bold text-sm text-slate-700">Subjects, Dates & Marks</h5>
-                        <button type="button" onclick="window.addEditSubjRow()" class="text-xs bg-amber-100 text-amber-700 hover:bg-amber-200 px-3 py-1.5 rounded-lg font-bold transition">+ Add Subject</button>
-                    </div>
-                    <div id="editSubjRows" class="space-y-3"></div>
-                </div>
-                <div class="flex gap-3 pt-4">
-                    <button type="button" onclick="document.getElementById('editExamModal').classList.add('hidden'); document.getElementById('editExamModal').classList.remove('flex');" class="flex-1 bg-slate-200 hover:bg-slate-300 text-slate-700 px-4 py-3 rounded-xl font-bold transition">Cancel</button>
-                    <button type="submit" class="flex-1 bg-amber-500 hover:bg-amber-600 text-white px-4 py-3 rounded-xl font-bold shadow-md transition">Update Exam</button>
-                </div>
-            </form>
-        </div>
-    </div>
+
     
     <!-- Fee Payment Modal -->
     <div id="feeModal" class="fixed inset-0 bg-black/60 z-50 hidden items-center justify-center p-4 backdrop-blur-sm">
@@ -1601,6 +1575,7 @@
                 if(!t.password && !db.settings.secureLogin) t.password = t.phone || '123456';
             });
             db.exams.forEach(ex => { if (ex.isPublished === undefined) ex.isPublished = false; });
+            if (window.migrateExamsV2) window.migrateExamsV2();
         }
 
         function checkAutoLogin() {
@@ -1974,6 +1949,9 @@
             if (!confirm(`Are you sure you want to promote students to Academic Year ${targetYear}?\n\n• Current year (${curYear}) financial records will be archived safely.\n• Students will advance to the next class.\n• New Fee Start Month: ${newStartMonth}\n• Previous dues carried forward: ${carryArrears ? 'YES' : 'NO'}\n\nClick OK to confirm promotion.`)) {
                 return;
             }
+
+            // Freeze which students sat each exam BEFORE classes change, so marks stay with this year's batch.
+            if (window.migrateExamsV2) window.migrateExamsV2();
 
             // Gather mappings
             const classMappings = {};
@@ -2750,6 +2728,7 @@
             else if (window.currentTab === 'settings') html = window.renderSettings(); 
             else if (window.currentTab === 'parent_portal') html = window.renderParentPortal();
             content.innerHTML = html;
+            if (window.currentTab === 'exams' && window.exAfterRender) window.exAfterRender();
         }
 
         // 2. HELPER FUNCTIONS - MONTH & FEE CALCULATIONS
@@ -2951,18 +2930,6 @@
             };
         };
 
-        window.getStudentRank = function(exId, admNo) {
-            const ex = db.exams.find(e => e.id === exId); if (!ex) return '-';
-            const stds = db.students.filter(s => s.class === ex.class && s.status !== 'discontinued'); let totals = [];
-            stds.forEach(s => {
-                let tot = 0; let hasMarks = false;
-                ex.subjects.forEach(sub => { let m = (ex.marks[s.admNo] && ex.marks[s.admNo][sub.name] !== undefined) ? ex.marks[s.admNo][sub.name] : '-'; if (m !== '-' && m !== 'AB') { tot += parseInt(m); hasMarks = true; } });
-                if(hasMarks) totals.push({ admNo: s.admNo, total: tot });
-            });
-            if (totals.length === 0) return '-'; totals.sort((a, b) => b.total - a.total); 
-            let rank = 1; for (let i = 0; i < totals.length; i++) { if (i > 0 && totals[i].total < totals[i-1].total) rank = i + 1; if (String(totals[i].admNo).trim() === String(admNo).trim()) return rank; }
-            return '-';
-        }
 
         // 3. MAIN UI MODULES
         window.renderDashboard = function() {
@@ -3281,6 +3248,7 @@
                                 ${std.leaveStatus === 'In Campus' ? `<button onclick="window.markLeave('${std.admNo}')" class="flex-1 md:flex-initial bg-amber-100 hover:bg-amber-200 text-amber-800 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold border transition whitespace-nowrap cursor-pointer"><i class="fas fa-sign-out-alt mr-1"></i>Mark OUT (Home)</button>` : `<button onclick="window.markReturn('${std.admNo}')" class="flex-1 md:flex-initial bg-emerald-100 hover:bg-emerald-200 text-emerald-800 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold border transition whitespace-nowrap cursor-pointer"><i class="fas fa-sign-in-alt mr-1"></i>Report IN</button>`}
                                 ${isAdmin ? `<button onclick="window.openDiscontinueModal('${std.admNo}')" class="bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm"><i class="fas fa-user-slash"></i> Discontinue Student</button>` : ''}
                             `}
+                            <button onclick="window.openStudentExamHistory('${std.admNo}')" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition flex items-center gap-1.5" title="All exams and marks of this student"><i class="fas fa-file-alt"></i> Exam Records</button>
                             ${isAdmin ? `<button onclick="window.openEditStudent('${std.admNo}')" class="bg-blue-50 hover:bg-blue-100 text-blue-600 border px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition cursor-pointer" title="Edit Profile"><i class="fas fa-edit"></i></button><button onclick="window.deleteStudent('${std.admNo}')" class="bg-rose-50 hover:bg-rose-100 text-rose-600 border px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition cursor-pointer" title="Delete Student"><i class="fas fa-trash"></i></button>` : ''}
                         </div>
                     </div>
@@ -5693,122 +5661,906 @@
             }
         };
 
-        // 6. EXAMS LOGIC (WITH PUBLISH)
+        // =====================================================================
+        // 6. EXAMINATIONS & MARK REGISTER (v2)
+        // Every exam belongs to ONE academic year + ONE class + ONE stream (Wafy / Arts).
+        // When an exam is created, the list of students in that class is frozen into
+        // exam.roster, so later class promotions never move marks to the wrong batch.
+        // Marks are always kept against the admission number: marks[admNo][subject].
+        //   - exams without CE:  marks[admNo][subject] = number | 'AB'
+        //   - exams with CE+TE:  marks[admNo][subject] = { ce: number|'AB'|null, te: number|'AB'|null }
+        // =====================================================================
+        const EXAM_STREAMS = {
+            wafy: { label: 'Wafy', ml: 'വാഫി', badge: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+            arts: { label: 'Arts', ml: 'ആർട്സ്', badge: 'bg-sky-100 text-sky-800 border-sky-200' }
+        };
+        const EXAM_TYPES = {
+            wafy: [
+                { v: 'semester', l: 'Semester Exam', ml: 'സെമസ്റ്റർ പരീക്ഷ', ce: true },
+                { v: 'wafy_other', l: 'Other Wafy Exam', ml: 'മറ്റ് പരീക്ഷ', ce: true }
+            ],
+            arts: [
+                { v: 'term1', l: '1st Term Exam', ml: 'ഒന്നാം ടേം', ce: false },
+                { v: 'term2', l: '2nd Term Exam', ml: 'രണ്ടാം ടേം', ce: false },
+                { v: 'annual', l: 'Annual Exam', ml: 'വാർഷിക പരീക്ഷ', ce: true }
+            ]
+        };
+        const exAdm = a => String(a === undefined || a === null ? '' : a).trim();
+        const exE = v => window.escHTML(v);
+        const exCanManage = () => window.currentUser && (window.currentUser.role === 'admin' || window.currentUser.role === 'admin1');
+        window.exTypeLabel = function(ex) {
+            const t = (EXAM_TYPES[ex.stream] || []).find(x => x.v === ex.examType);
+            let l = t ? t.l : (ex.examType || 'Exam');
+            if (ex.examType === 'semester' && ex.semNo) l = 'Semester ' + ex.semNo + ' Exam';
+            return l;
+        };
+        window.exYearSort = (a, b) => String(b).localeCompare(String(a));
+
+        // Which students were in a class in a given academic year
+        window.exClassStudentsForYear = function(cls, year) {
+            const cur = db.settings.currentAcademicYear;
+            return (db.students || []).filter(s => {
+                if (year === cur) return s.class === cls && s.status !== 'discontinued' && s.status !== 'alumni';
+                const h = s.academicHistory && s.academicHistory[year];
+                return h && h.class === cls;
+            });
+        };
+        window.exClassesForYear = function(year) {
+            const cur = db.settings.currentAcademicYear;
+            const set = new Set();
+            (db.students || []).forEach(s => {
+                if (year === cur) { if (s.class && s.status !== 'discontinued' && s.status !== 'alumni') set.add(s.class); }
+                else { const h = s.academicHistory && s.academicHistory[year]; if (h && h.class) set.add(h.class); }
+            });
+            return [...set].sort();
+        };
+        window.exYears = function() {
+            const set = new Set(db.settings.academicYears || []);
+            set.add(db.settings.currentAcademicYear);
+            (db.exams || []).forEach(e => e.academicYear && set.add(e.academicYear));
+            return [...set].filter(Boolean).sort(window.exYearSort);
+        };
+
+        // Bring old exams (single "marks" value, linked only by class name) into the new structure.
+        // Nothing is deleted: marks stay exactly as they were, keyed by admission number.
+        window.migrateExamsV2 = function() {
+            if (!db || !Array.isArray(db.exams)) return false;
+            let changed = false;
+            const cur = (db.settings && db.settings.currentAcademicYear) || '2026-2027';
+            db.exams.forEach(ex => {
+                if (!ex.marks || typeof ex.marks !== 'object') { ex.marks = {}; changed = true; }
+                if (!Array.isArray(ex.subjects)) { ex.subjects = []; changed = true; }
+                if (ex.isPublished === undefined) { ex.isPublished = false; changed = true; }
+                if (!ex.academicYear) { ex.academicYear = cur; changed = true; }
+                if (!ex.stream) { ex.stream = 'wafy'; ex.needsReview = true; changed = true; }
+                if (!ex.examType) { ex.examType = ex.stream === 'arts' ? 'term1' : 'semester'; changed = true; }
+                if (ex.hasCE === undefined) { ex.hasCE = false; changed = true; }
+                ex.subjects.forEach(sub => {
+                    if (sub.teMax === undefined) { sub.teMax = parseInt(sub.maxMarks) || 0; changed = true; }
+                    if (sub.ceMax === undefined) { sub.ceMax = 0; changed = true; }
+                    if (sub.passMark === undefined) { sub.passMark = 0; changed = true; }
+                    if (sub.date === undefined) { sub.date = ''; changed = true; }
+                    const total = ex.hasCE ? (parseInt(sub.ceMax) || 0) + (parseInt(sub.teMax) || 0) : (parseInt(sub.teMax) || 0);
+                    if (sub.maxMarks !== total) { sub.maxMarks = total; changed = true; }
+                });
+                if (!Array.isArray(ex.roster)) {
+                    // Students who already have marks in this exam + students of that class right now.
+                    const set = new Set(Object.keys(ex.marks).map(exAdm).filter(Boolean));
+                    if (ex.academicYear === cur) {
+                        (db.students || []).forEach(s => {
+                            if (s.class === ex.class && s.status !== 'discontinued' && s.status !== 'alumni') set.add(exAdm(s.admNo));
+                        });
+                    }
+                    ex.roster = [...set];
+                    changed = true;
+                }
+            });
+            return changed;
+        };
+
+        window.exInRoster = (ex, adm) => Array.isArray(ex.roster) && ex.roster.some(a => exAdm(a) === exAdm(adm));
+        window.exRosterStudents = function(ex) {
+            const byAdm = {};
+            (db.students || []).forEach(s => { byAdm[exAdm(s.admNo)] = s; });
+            return (ex.roster || []).map(a => byAdm[exAdm(a)]).filter(Boolean).sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+        };
+        window.exSubMax = (ex, sub) => ex.hasCE ? (parseInt(sub.ceMax) || 0) + (parseInt(sub.teMax) || 0) : (parseInt(sub.teMax) || 0);
+
+        // One mark cell → { ce, te } with values number | 'AB' | null
+        window.exGetCell = function(ex, adm, subName) {
+            const row = ex.marks && (ex.marks[exAdm(adm)] || ex.marks[adm]);
+            const raw = row ? row[subName] : undefined;
+            if (raw === undefined || raw === null || raw === '') return { ce: null, te: null };
+            if (typeof raw === 'object') return { ce: raw.ce === undefined ? null : raw.ce, te: raw.te === undefined ? null : raw.te };
+            return { ce: null, te: raw };
+        };
+        // Total, absent and fail status of one subject for one student
+        window.exCellResult = function(ex, adm, sub) {
+            const c = window.exGetCell(ex, adm, sub.name);
+            const isNum = v => v !== null && v !== 'AB' && !isNaN(parseFloat(v));
+            const parts = ex.hasCE ? [c.ce, c.te] : [c.te];
+            const entered = parts.some(v => v !== null);
+            const absent = c.te === 'AB';
+            let total = null;
+            if (parts.some(isNum)) total = parts.filter(isNum).reduce((a, v) => a + parseFloat(v), 0);
+            const max = window.exSubMax(ex, sub);
+            const fail = (absent && !ex.hasCE) || (total !== null && (parseFloat(sub.passMark) || 0) > 0 && total < parseFloat(sub.passMark)) || (absent && ex.hasCE);
+            let display = '-';
+            if (entered) display = absent && total === null ? 'AB' : (total === null ? '-' : String(+total.toFixed(2)));
+            return { ce: c.ce, te: c.te, total, absent, fail: entered && fail, entered, max, display };
+        };
+        window.exStudentSummary = function(ex, adm) {
+            let total = 0, max = 0, any = false, failed = false, absentAll = true;
+            ex.subjects.forEach(sub => {
+                const r = window.exCellResult(ex, adm, sub);
+                max += r.max;
+                if (r.entered) any = true;
+                if (r.total !== null) { total += r.total; absentAll = false; }
+                if (r.fail) failed = true;
+            });
+            const complete = ex.subjects.every(sub => window.exCellResult(ex, adm, sub).entered);
+            const perc = max > 0 && any ? (total / max) * 100 : null;
+            return { total: +total.toFixed(2), max, any, perc, result: !any ? '-' : (failed ? 'FAILED' : (complete ? 'PASSED' : 'INCOMPLETE')), absentAll };
+        };
+
+        window.getStudentRank = function(exId, admNo) {
+            const ex = (db.exams || []).find(e => e.id === exId); if (!ex) return '-';
+            const stds = window.exRosterStudents(ex).filter(s => s.status !== 'discontinued');
+            const totals = [];
+            stds.forEach(s => { const sm = window.exStudentSummary(ex, s.admNo); if (sm.any && !sm.absentAll) totals.push({ admNo: exAdm(s.admNo), total: sm.total }); });
+            if (!totals.length) return '-';
+            totals.sort((a, b) => b.total - a.total);
+            let rank = 1;
+            for (let i = 0; i < totals.length; i++) {
+                if (i > 0 && totals[i].total < totals[i - 1].total) rank = i + 1;
+                if (totals[i].admNo === exAdm(admNo)) return rank;
+            }
+            return '-';
+        };
+
+        window.exFilter = window.exFilter || { year: '', cls: '', stream: '' };
+        window.exState = window.exState || { tab: 'view', markExam: '', histAdm: '' };
+
         window.renderExams = function() {
-            const classes = [...new Set(db.students.map(s => s.class))].filter(Boolean).sort();
+            window.migrateExamsV2();
+            const f = window.exFilter;
+            if (!f.year) f.year = db.settings.currentAcademicYear;
+            const years = window.exYears();
+            const manage = exCanManage();
+            const list = (db.exams || []).filter(e => (f.year === 'all' || e.academicYear === f.year) && (!f.cls || e.class === f.cls) && (!f.stream || e.stream === f.stream));
+            const allClasses = [...new Set((db.exams || []).filter(e => f.year === 'all' || e.academicYear === f.year).map(e => e.class))].filter(Boolean).sort();
+            const tab = window.exState.tab;
+            const tabBtn = (id, label) => `<button onclick="window.switchExamTab('${id}')" id="exTab_${id}" class="px-4 sm:px-6 py-3 font-bold tab-btn text-sm ${tab === id ? 'active' : 'text-slate-500'}">${label}</button>`;
+            const review = (db.exams || []).filter(e => e.needsReview).length;
             return `
-                <div class="max-w-6xl mx-auto space-y-6"><h2 class="text-2xl font-extrabold text-slate-800">Examinations</h2>
-                    <div class="flex gap-2 border-b mb-6"><button onclick="window.switchExamTab('view')" id="exTab_view" class="px-6 py-3 font-bold tab-btn active">View Marklists</button>${window.currentUser.role === 'admin' || window.currentUser.role === 'admin1' ? `<button onclick="window.switchExamTab('create')" id="exTab_create" class="px-6 py-3 font-bold tab-btn text-slate-500">Create Exam</button><button onclick="window.switchExamTab('marks')" id="exTab_marks" class="px-6 py-3 font-bold tab-btn text-slate-500">Enter Marks</button>` : ''}</div>
-                    
-                    <div id="exView_view" class="space-y-4">
-                        ${db.exams.map(ex => `
-                            <div class="bg-white p-5 rounded-xl border flex flex-col md:flex-row justify-between items-start md:items-center shadow-sm gap-4 ${ex.isPublished ? 'border-emerald-300' : ''}">
-                                <div>
-                                    <h4 class="font-black text-lg flex items-center gap-2">${ex.name} ${ex.isPublished ? '<span class="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-1 rounded font-bold uppercase">Published</span>' : '<span class="text-[10px] bg-amber-100 text-amber-700 px-2 py-1 rounded font-bold uppercase"><i class="fas fa-lock mr-1"></i> Hidden</span>'}</h4>
-                                    <p class="text-sm font-bold text-slate-500 mt-1">${ex.class} | ${ex.subjects.length} Subjects</p>
-                                </div>
-                                <div class="flex flex-wrap gap-2 items-center">
-                                    ${window.currentUser.role === 'admin' || window.currentUser.role === 'admin1' ? `
-                                        <button onclick="window.togglePublishExam('${ex.id}')" class="${ex.isPublished ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'} px-4 py-2 rounded-lg font-bold text-sm border transition shadow-sm hover:bg-opacity-80">
-                                            <i class="fas ${ex.isPublished ? 'fa-eye' : 'fa-eye-slash'} mr-1"></i> ${ex.isPublished ? 'Unpublish' : 'Publish'}
-                                        </button>
-                                        <div class="h-6 w-px bg-slate-200 mx-1 hidden md:block"></div>
-                                        <button onclick="window.editExam('${ex.id}')" class="bg-amber-50 hover:bg-amber-100 text-amber-700 px-3 py-2 rounded-lg font-bold text-sm border transition"><i class="fas fa-edit"></i></button>
-                                        <button onclick="window.deleteExam('${ex.id}')" class="bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-2 rounded-lg font-bold text-sm border transition"><i class="fas fa-trash"></i></button>
-                                    ` : ''}
-                                    <button onclick="window.printClassMarklist('${ex.id}')" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-4 py-2 rounded-lg font-bold text-sm border transition"><i class="fas fa-print mr-1"></i> Marklist</button>
-                                </div>
+                <div class="max-w-6xl mx-auto space-y-5">
+                    <div class="flex flex-col md:flex-row md:items-end justify-between gap-3">
+                        <div>
+                            <h2 class="text-2xl font-extrabold text-slate-800">Examinations & Mark Register</h2>
+                            <p class="text-xs text-slate-500 mt-0.5">പരീക്ഷകളും മാർക്ക് രജിസ്റ്ററും — ഓരോ പരീക്ഷയും ഒരു അക്കാദമിക് വർഷത്തിലെ ഒരു ക്ലാസിലേക്ക് മാത്രം</p>
+                        </div>
+                        <div class="flex flex-wrap gap-2 text-xs">
+                            <select onchange="window.exFilter.year=this.value; window.exFilter.cls=''; window.renderApp()" class="border p-2 rounded-lg font-bold bg-white">
+                                ${years.map(y => `<option value="${exE(y)}" ${f.year === y ? 'selected' : ''}>${exE(y)}${y === db.settings.currentAcademicYear ? ' (Current)' : ''}</option>`).join('')}
+                                <option value="all" ${f.year === 'all' ? 'selected' : ''}>All Years</option>
+                            </select>
+                            <select onchange="window.exFilter.cls=this.value; window.renderApp()" class="border p-2 rounded-lg font-bold bg-white">
+                                <option value="">All Classes</option>
+                                ${allClasses.map(c => `<option value="${exE(c)}" ${f.cls === c ? 'selected' : ''}>${exE(c)}</option>`).join('')}
+                            </select>
+                            <select onchange="window.exFilter.stream=this.value; window.renderApp()" class="border p-2 rounded-lg font-bold bg-white">
+                                <option value="">Wafy + Arts</option>
+                                <option value="wafy" ${f.stream === 'wafy' ? 'selected' : ''}>Wafy only</option>
+                                <option value="arts" ${f.stream === 'arts' ? 'selected' : ''}>Arts only</option>
+                            </select>
+                        </div>
+                    </div>
+                    ${manage && review ? `<div class="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-3 text-xs font-bold flex items-start gap-2"><i class="fas fa-exclamation-triangle mt-0.5"></i><span>${review} exam(s) were moved from the old system. Their marks are safe. Please open <b>Edit</b> on each one marked <span class="bg-amber-200 px-1 rounded">Check type</span> and confirm whether it is a Wafy or Arts exam and its exam type. (പഴയ സിസ്റ്റത്തിലെ പരീക്ഷകൾ — വാഫിയോ ആർട്സോ എന്ന് ഉറപ്പാക്കുക)</span></div>` : ''}
+                    <div class="flex gap-1 border-b overflow-x-auto">
+                        ${tabBtn('view', 'Exams')}
+                        ${manage ? tabBtn('create', 'Create Exam') + tabBtn('marks', 'Enter / Upload Marks') : ''}
+                        ${tabBtn('records', 'Student Records')}
+                    </div>
+                    <div id="exView_view" class="${tab === 'view' ? '' : 'hidden'} space-y-3">${window.exRenderList(list)}</div>
+                    ${manage ? `<div id="exView_create" class="${tab === 'create' ? '' : 'hidden'}">${window.exRenderForm(null)}</div>
+                    <div id="exView_marks" class="${tab === 'marks' ? '' : 'hidden'} space-y-4">${window.exRenderMarksPicker(list)}<div id="markEntryArea"></div></div>` : ''}
+                    <div id="exView_records" class="${tab === 'records' ? '' : 'hidden'} space-y-4">${window.exRenderRecordsTab()}</div>
+                </div>`;
+        };
+        window.exAfterRender = function() {
+            if (window.currentTab !== 'exams') return;
+            if (window.exState.tab === 'marks' && window.exState.markExam) window.loadMarkEntry();
+            if (window.exState.tab === 'create') window.exFormRefresh('c');
+            if (window.exState.tab === 'records' && window.exState.histAdm) window.exShowRecord(window.exState.histAdm);
+        };
+        window.switchExamTab = function(t) {
+            window.exState.tab = t;
+            ['view', 'create', 'marks', 'records'].forEach(x => {
+                const b = document.getElementById('exTab_' + x), v = document.getElementById('exView_' + x);
+                if (b) { b.classList.toggle('active', x === t); b.classList.toggle('text-slate-500', x !== t); }
+                if (v) v.classList.toggle('hidden', x !== t);
+            });
+            window.exAfterRender();
+        };
+
+        window.exRenderList = function(list) {
+            const manage = exCanManage();
+            if (!list.length) return '<p class="text-slate-500 bg-white p-6 rounded-xl border text-center font-bold">No exams for this selection. (ഈ വർഷം/ക്ലാസിൽ പരീക്ഷകളില്ല)</p>';
+            const groups = {};
+            list.forEach(e => { const k = e.academicYear + '||' + e.class; (groups[k] = groups[k] || []).push(e); });
+            return Object.keys(groups).sort((a, b) => window.exYearSort(a.split('||')[0], b.split('||')[0]) || a.localeCompare(b)).map(k => {
+                const [yr, cls] = k.split('||');
+                return `<div class="space-y-2"><h3 class="text-xs font-black uppercase tracking-wider text-slate-500 mt-2"><i class="fas fa-users mr-1"></i>${exE(cls)} · ${exE(yr)}</h3>
+                ${groups[k].map(ex => {
+                    const roster = window.exRosterStudents(ex);
+                    const done = roster.filter(s => ex.subjects.length && ex.subjects.every(sub => window.exCellResult(ex, s.admNo, sub).entered)).length;
+                    const st = EXAM_STREAMS[ex.stream] || EXAM_STREAMS.wafy;
+                    return `<div class="bg-white p-4 rounded-xl border flex flex-col md:flex-row justify-between items-start md:items-center shadow-sm gap-3 ${ex.isPublished ? 'border-emerald-300' : ''}">
+                        <div class="min-w-0">
+                            <h4 class="font-black text-base sm:text-lg flex flex-wrap items-center gap-2">${exE(ex.name)}
+                                ${ex.isPublished ? '<span class="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded font-bold uppercase">Published</span>' : '<span class="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-bold uppercase"><i class="fas fa-lock mr-1"></i>Hidden</span>'}
+                                ${ex.needsReview && manage ? '<span class="text-[10px] bg-amber-200 text-amber-900 px-2 py-0.5 rounded font-bold uppercase">Check type</span>' : ''}
+                            </h4>
+                            <div class="flex flex-wrap gap-1.5 mt-1.5 text-[11px] font-bold">
+                                <span class="px-2 py-0.5 rounded border ${st.badge}">${st.label} · ${st.ml}</span>
+                                <span class="px-2 py-0.5 rounded border bg-slate-50">${exE(window.exTypeLabel(ex))}</span>
+                                <span class="px-2 py-0.5 rounded border ${ex.hasCE ? 'bg-violet-50 text-violet-700 border-violet-200' : 'bg-slate-50 text-slate-600'}">${ex.hasCE ? 'CE + TE' : 'TE only'}</span>
+                                <span class="px-2 py-0.5 rounded border bg-slate-50">${ex.subjects.length} subjects</span>
+                                <span class="px-2 py-0.5 rounded border ${done === roster.length && roster.length ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'}">Marks: ${done}/${roster.length} students</span>
                             </div>
-                        `).join('') || '<p class="text-slate-500 bg-white p-6 rounded-xl border text-center font-bold">No exams created.</p>'}
-                    </div>
+                        </div>
+                        <div class="flex flex-wrap gap-2 items-center">
+                            ${manage ? `
+                                <button onclick="window.togglePublishExam('${ex.id}')" class="${ex.isPublished ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'} px-3 py-2 rounded-lg font-bold text-xs border"><i class="fas ${ex.isPublished ? 'fa-eye' : 'fa-eye-slash'} mr-1"></i>${ex.isPublished ? 'Unpublish' : 'Publish'}</button>
+                                <button onclick="window.exOpenMarks('${ex.id}')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg font-bold text-xs"><i class="fas fa-pen mr-1"></i>Marks</button>
+                                <button onclick="window.editExam('${ex.id}')" class="bg-amber-50 hover:bg-amber-100 text-amber-700 px-3 py-2 rounded-lg font-bold text-xs border" title="Edit"><i class="fas fa-edit"></i></button>
+                                <button onclick="window.deleteExam('${ex.id}')" class="bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-2 rounded-lg font-bold text-xs border" title="Delete"><i class="fas fa-trash"></i></button>
+                            ` : ''}
+                            <button onclick="window.printClassMarklist('${ex.id}')" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-2 rounded-lg font-bold text-xs border"><i class="fas fa-print mr-1"></i>Marklist</button>
+                        </div>
+                    </div>`;
+                }).join('')}</div>`;
+            }).join('');
+        };
 
-                    ${window.currentUser.role === 'admin' || window.currentUser.role === 'admin1' ? `
-                    <div id="exView_create" class="hidden bg-white p-6 rounded-xl border shadow-sm">
-                        <form onsubmit="window.saveExam(event)" class="space-y-6">
-                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="text-xs font-bold text-slate-500">Exam Name</label><input required id="cExName" class="w-full border p-3 rounded-lg text-sm bg-slate-50"></div><div><label class="text-xs font-bold text-slate-500">Target Class</label><select required id="cExClass" class="w-full border p-3 rounded-lg text-sm bg-slate-50"><option value="">--Select--</option>${classes.map(c=>`<option value="${c}">${c}</option>`).join('')}</select></div></div>
-                            <div class="border p-5 rounded-xl bg-slate-50"><div class="flex justify-between items-center mb-4"><h5 class="font-bold text-sm">Subjects, Dates & Marks</h5><button type="button" onclick="window.addSubjRow()" class="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg shadow font-bold">+ Add Subject</button></div><div id="subjRows" class="space-y-3"></div></div>
-                            <button type="submit" class="bg-[#022c22] text-white px-8 py-3 rounded-xl font-bold">Save Exam</button>
-                        </form>
+        window.togglePublishExam = function(id) {
+            const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            ex.isPublished = !ex.isPublished;
+            window.saveDB();
+            window.showToast(ex.isPublished ? 'Exam Published to Parents!' : 'Exam Hidden from Parents!', ex.isPublished ? 'success' : 'error');
+            window.renderApp();
+        };
+        window.exOpenMarks = function(id) { window.exState.markExam = id; window.exState.tab = 'marks'; window.renderApp(); };
+
+        // ---------- Create / Edit exam form ----------
+        // p = 'c' (create tab) or 'e' (edit modal)
+        window.exRenderForm = function(ex) {
+            const p = ex ? 'e' : 'c';
+            const cur = db.settings.currentAcademicYear;
+            const years = window.exYears();
+            const stream = ex ? ex.stream : 'wafy';
+            const sameStream = (db.exams || []).filter(e => !ex || e.id !== ex.id);
+            return `
+            <form onsubmit="window.${ex ? 'saveEditedExam' : 'saveExam'}(event)" class="bg-white p-5 sm:p-6 rounded-xl border shadow-sm space-y-5">
+                ${ex ? `<input type="hidden" id="eExId" value="${ex.id}">` : ''}
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div><label class="text-xs font-bold text-slate-500">Academic Year (അക്കാദമിക് വർഷം)</label>
+                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold">${exE(ex.academicYear)}</div>` :
+                        `<select required id="cExYear" onchange="window.exFormRefresh('c', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">${years.map(y => `<option value="${exE(y)}" ${y === cur ? 'selected' : ''}>${exE(y)}${y === cur ? ' (Current)' : ''}</option>`).join('')}</select>`}
                     </div>
-                    <div id="exView_marks" class="hidden space-y-4">
-                        <div class="bg-white p-6 rounded-xl border grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="text-xs font-bold text-slate-500">Select Exam</label><select id="mExId" onchange="window.updateMarkSubj()" class="w-full border p-3 rounded-lg"><option value="">-Select Exam-</option>${db.exams.map(e=>`<option value="${e.id}">${e.name} (${e.class})</option>`).join('')}</select></div><div><label class="text-xs font-bold text-slate-500">Select Subject</label><select id="mSubj" onchange="window.loadMarkEntry()" class="w-full border p-3 rounded-lg" disabled><option value="">-Select Subject-</option></select></div></div>
-                        <div id="markEntryArea" class="bg-white p-0 rounded-xl border hidden"></div>
-                    </div>` : ''}
+                    <div><label class="text-xs font-bold text-slate-500">Class (ക്ലാസ്)</label>
+                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold">${exE(ex.class)}</div>` :
+                        `<select required id="cExClass" onchange="window.exFormRefresh('c')" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>`}
+                    </div>
+                    <div><label class="text-xs font-bold text-slate-500">Category (വിഭാഗം)</label>
+                        <select required id="${p}ExStream" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">
+                            <option value="wafy" ${stream === 'wafy' ? 'selected' : ''}>Wafy subjects (വാഫി)</option>
+                            <option value="arts" ${stream === 'arts' ? 'selected' : ''}>Arts subjects (ആർട്സ്)</option>
+                        </select>
+                    </div>
+                    <div><label class="text-xs font-bold text-slate-500">Exam Type</label>
+                        <select required id="${p}ExType" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold" data-init="${ex ? exE(ex.examType) : ''}"></select>
+                    </div>
+                    <div id="${p}ExSemWrap"><label class="text-xs font-bold text-slate-500">Semester No.</label>
+                        <input type="number" min="1" max="20" id="${p}ExSem" value="${ex && ex.semNo ? ex.semNo : ''}" oninput="window.exAutoName('${p}')" placeholder="e.g. 1" class="w-full border p-3 rounded-lg text-sm bg-slate-50">
+                    </div>
+                    <div><label class="text-xs font-bold text-slate-500">Exam Name (shown on marklists)</label>
+                        <input required id="${p}ExName" value="${ex ? exE(ex.name) : ''}" oninput="this.dataset.touched='1'" ${ex ? 'data-touched="1"' : ''} class="w-full border p-3 rounded-lg text-sm bg-slate-50">
+                    </div>
                 </div>
-            `;
-        }
+                <label class="flex items-center gap-2 bg-violet-50 border border-violet-200 rounded-lg p-3 text-sm font-bold text-violet-900 cursor-pointer">
+                    <input type="checkbox" id="${p}ExCE" ${ex ? (ex.hasCE ? 'checked data-touched="1"' : 'data-touched="1"') : 'checked'} onchange="this.dataset.touched='1'; window.exFormRefresh('${p}')" class="w-4 h-4">
+                    <span>This exam has CE (Continuous Evaluation) + TE (Terminal Evaluation) marks</span>
+                </label>
+                <p id="${p}ExCEHint" class="text-[11px] text-slate-500 -mt-3"></p>
+                ${!ex ? `<div id="cExRosterInfo" class="text-xs font-bold bg-slate-50 border rounded-lg p-3"></div>` : `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"><span>${(ex.roster || []).length} students are linked to this exam.</span><button type="button" onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg text-indigo-700"><i class="fas fa-user-plus mr-1"></i>Add students who joined ${exE(ex.class)} later</button></div>`}
+                <div class="border p-4 rounded-xl bg-slate-50">
+                    <div class="flex flex-wrap gap-2 justify-between items-center mb-3">
+                        <h5 class="font-bold text-sm">Subjects (വിഷയങ്ങൾ)</h5>
+                        <div class="flex flex-wrap gap-2">
+                            ${sameStream.length ? `<select onchange="if(this.value){window.exCopySubjects('${p}', this.value); this.value='';}" class="text-xs border rounded-lg p-1.5 bg-white font-bold"><option value="">Copy subjects from…</option>${sameStream.slice().sort((a, b) => window.exYearSort(a.academicYear, b.academicYear)).map(e => `<option value="${e.id}">${exE(e.name)} — ${exE(e.class)} ${exE(e.academicYear)}</option>`).join('')}</select>` : ''}
+                            <button type="button" onclick="window.addSubjRow('${p}')" class="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg shadow font-bold">+ Add Subject</button>
+                        </div>
+                    </div>
+                    <div class="hidden sm:flex gap-2 text-[10px] font-black uppercase text-slate-400 px-2 mb-1"><span class="flex-1">Subject</span><span class="w-36">Date (optional)</span><span class="w-20 ce-col-${p}">CE Max</span><span class="w-20">TE Max</span><span class="w-20">Pass (total)</span><span class="w-8"></span></div>
+                    <div id="${p}SubjRows" class="space-y-2"></div>
+                </div>
+                <div class="flex gap-3">
+                    ${ex ? `<button type="button" onclick="window.exCloseModal()" class="flex-1 bg-slate-200 text-slate-700 px-4 py-3 rounded-xl font-bold">Cancel</button>` : ''}
+                    <button type="submit" class="${ex ? 'flex-1 bg-amber-500 hover:bg-amber-600' : 'bg-[#022c22]'} text-white px-8 py-3 rounded-xl font-bold">${ex ? 'Update Exam' : 'Create Exam'}</button>
+                </div>
+            </form>`;
+        };
+        window.exFormRefresh = function(p, typeChanged) {
+            const streamEl = document.getElementById(p + 'ExStream'); if (!streamEl) return;
+            const stream = streamEl.value;
+            const typeEl = document.getElementById(p + 'ExType');
+            const prev = typeEl.value || typeEl.dataset.init;
+            const types = EXAM_TYPES[stream];
+            typeEl.innerHTML = types.map(t => `<option value="${t.v}">${t.l} (${t.ml})</option>`).join('');
+            typeEl.value = types.some(t => t.v === prev) ? prev : types[0].v;
+            typeEl.dataset.init = '';
+            const t = types.find(x => x.v === typeEl.value);
+            const ceEl = document.getElementById(p + 'ExCE');
+            if (typeChanged && !ceEl.dataset.touched) ceEl.checked = t.ce;
+            document.getElementById(p + 'ExCEHint').textContent = stream === 'wafy'
+                ? 'Wafy semester exams normally have both CE and TE.'
+                : 'Arts: CE + TE only for the Annual exam. Term exams have TE only (no CE).';
+            document.getElementById(p + 'ExSemWrap').classList.toggle('hidden', typeEl.value !== 'semester');
+            document.querySelectorAll('.ce-col-' + p).forEach(el => el.classList.toggle('hidden', !ceEl.checked));
+            if (p === 'c') {
+                const yEl = document.getElementById('cExYear'), cEl = document.getElementById('cExClass');
+                const prevCls = cEl.value;
+                const classes = window.exClassesForYear(yEl.value);
+                cEl.innerHTML = '<option value="">--Select class--</option>' + classes.map(c => `<option value="${exE(c)}">${exE(c)}</option>`).join('');
+                if (classes.includes(prevCls)) cEl.value = prevCls;
+                const n = cEl.value ? window.exClassStudentsForYear(cEl.value, yEl.value).length : 0;
+                document.getElementById('cExRosterInfo').innerHTML = cEl.value
+                    ? `<i class="fas fa-users text-indigo-600 mr-1"></i>${n} students of <b>${exE(cEl.value)}</b> in <b>${exE(yEl.value)}</b> will be linked to this exam. Their marks stay with them even after promotion.`
+                    : (classes.length ? 'Select a class.' : `No class records found for ${exE(yEl.value)}.`);
+                if (!document.querySelector('#cSubjRows .subj-row')) window.addSubjRow('c');
+            }
+            window.exAutoName(p);
+        };
+        window.exAutoName = function(p) {
+            const nameEl = document.getElementById(p + 'ExName'); if (!nameEl || nameEl.dataset.touched) return;
+            const stream = document.getElementById(p + 'ExStream').value;
+            const type = document.getElementById(p + 'ExType').value;
+            const sem = (document.getElementById(p + 'ExSem') || {}).value;
+            const yr = p === 'c' ? document.getElementById('cExYear').value : '';
+            const fake = { stream, examType: type, semNo: sem };
+            nameEl.value = (stream === 'arts' ? 'Arts ' : 'Wafy ') + window.exTypeLabel(fake) + (yr ? ' ' + yr : '');
+        };
+        window.addSubjRow = function(p, sub, isCopy) {
+            p = p || 'c';
+            const box = document.getElementById(p + 'SubjRows'); if (!box) return;
+            const div = document.createElement('div');
+            div.className = 'flex gap-2 items-center subj-row bg-white p-2 rounded-lg border flex-wrap';
+            const ce = document.getElementById(p + 'ExCE');
+            div.innerHTML = `<input type="hidden" class="orig-subj-name" value="${sub && !isCopy ? exE(sub.name) : ''}">
+                <input type="text" placeholder="Subject Name" required value="${sub ? exE(sub.name) : ''}" class="s-name flex-1 min-w-[150px] border p-2 rounded text-sm">
+                <input type="date" value="${sub && sub.date ? exE(sub.date) : ''}" class="s-date w-36 border p-2 rounded text-sm">
+                <input type="number" min="0" placeholder="CE" value="${sub ? (sub.ceMax || '') : ''}" class="s-ce w-20 border p-2 rounded text-sm ce-col-${p} ${ce && !ce.checked ? 'hidden' : ''}">
+                <input type="number" min="1" placeholder="TE" required value="${sub ? (sub.teMax || '') : ''}" class="s-te w-20 border p-2 rounded text-sm">
+                <input type="number" min="0" placeholder="Pass" value="${sub ? (sub.passMark || '') : ''}" class="s-pass w-20 border p-2 rounded text-sm">
+                <button type="button" onclick="this.parentElement.remove()" class="text-rose-500 p-2 w-8"><i class="fas fa-trash"></i></button>`;
+            box.appendChild(div);
+        };
+        window.exCopySubjects = function(p, fromId) {
+            const src = db.exams.find(e => e.id === fromId); if (!src) return;
+            const box = document.getElementById(p + 'SubjRows');
+            box.querySelectorAll('.subj-row').forEach(r => { if (!r.querySelector('.s-name').value.trim()) r.remove(); });
+            src.subjects.forEach(s => window.addSubjRow(p, { name: s.name, ceMax: s.ceMax, teMax: s.teMax, passMark: s.passMark, date: '' }, true));
+        };
+        window.exReadSubjects = function(p, hasCE) {
+            const rows = document.querySelectorAll('#' + p + 'SubjRows .subj-row');
+            const subs = [], renames = {}, seen = new Set();
+            let err = '';
+            rows.forEach(r => {
+                const name = r.querySelector('.s-name').value.trim().replace(/\s+/g, ' ');
+                if (!name) return;
+                if (seen.has(name.toLowerCase())) err = `Subject "${name}" is added twice.`;
+                seen.add(name.toLowerCase());
+                const ceMax = hasCE ? (parseInt(r.querySelector('.s-ce').value) || 0) : 0;
+                const teMax = parseInt(r.querySelector('.s-te').value) || 0;
+                if (teMax <= 0) err = `Enter the TE max mark for "${name}".`;
+                const sub = { name, date: r.querySelector('.s-date').value || '', ceMax, teMax, maxMarks: ceMax + teMax, passMark: parseInt(r.querySelector('.s-pass').value) || 0 };
+                subs.push(sub);
+                const orig = r.querySelector('.orig-subj-name').value;
+                if (orig && orig !== name) renames[orig] = name;
+            });
+            if (!subs.length) err = err || 'Add at least one subject!';
+            return { subs, renames, err };
+        };
+        window.saveExam = function(e) {
+            e.preventDefault();
+            const year = document.getElementById('cExYear').value;
+            const cls = document.getElementById('cExClass').value;
+            if (!cls) return alert('Select a class.');
+            const hasCE = document.getElementById('cExCE').checked;
+            const { subs, err } = window.exReadSubjects('c', hasCE);
+            if (err) return alert(err);
+            const stds = window.exClassStudentsForYear(cls, year);
+            if (!stds.length) return alert('No students found in this class for ' + year + '.');
+            const stream = document.getElementById('cExStream').value;
+            const type = document.getElementById('cExType').value;
+            const exam = {
+                id: 'ex_' + Date.now(), name: document.getElementById('cExName').value.trim(),
+                academicYear: year, class: cls, stream, examType: type,
+                semNo: type === 'semester' ? (parseInt(document.getElementById('cExSem').value) || null) : null,
+                hasCE, subjects: subs, roster: stds.map(s => exAdm(s.admNo)), marks: {}, isPublished: false,
+                createdAt: new Date().toISOString(), createdBy: (window.currentUser && window.currentUser.name) || ''
+            };
+            const dup = db.exams.find(x => x.academicYear === year && x.class === cls && x.name.toLowerCase() === exam.name.toLowerCase());
+            if (dup && !confirm('An exam with the same name already exists for this class and year. Create another one?')) return;
+            db.exams.push(exam);
+            window.saveDB();
+            window.showToast(`Exam created for ${cls} (${stds.length} students)`);
+            window.exFilter.year = year;
+            window.exOpenMarks(exam.id);
+        };
 
-        window.togglePublishExam = function(id) { const ex = db.exams.find(e => e.id === id); if(ex) { ex.isPublished = !ex.isPublished; window.saveDB(); window.showToast(ex.isPublished ? 'Exam Published to Parents!' : 'Exam Hidden from Parents!', ex.isPublished ? 'success' : 'error'); window.renderApp(); } }
-        window.switchExamTab = function(t) { ['view', 'create', 'marks'].forEach(x => { if(document.getElementById('exTab_'+x)) { document.getElementById('exTab_'+x).classList.remove('active', 'text-slate-500'); if(x === t) document.getElementById('exTab_'+x).classList.add('active'); else document.getElementById('exTab_'+x).classList.add('text-slate-500'); } if(document.getElementById('exView_'+x)) { document.getElementById('exView_'+x).classList.add('hidden'); if(x === t) document.getElementById('exView_'+x).classList.remove('hidden'); } }); if(t === 'create' && document.getElementById('subjRows').innerHTML === '') window.addSubjRow(); }
-        window.addSubjRow = function() { const div = document.createElement('div'); div.className = "flex gap-2 items-center subj-row bg-white p-2 rounded-lg border flex-wrap"; div.innerHTML = `<input type="text" placeholder="Subject Name" required class="flex-1 min-w-[150px] border p-2 rounded text-sm"><input type="date" required class="border p-2 rounded text-sm"><input type="number" placeholder="Max" required class="w-20 border p-2 rounded text-sm"><input type="number" placeholder="Pass" required class="w-20 border p-2 rounded text-sm"><button type="button" onclick="this.parentElement.remove()" class="text-rose-500 p-2"><i class="fas fa-trash"></i></button>`; document.getElementById('subjRows').appendChild(div); }
-        window.saveExam = function(e) { e.preventDefault(); const rows = document.querySelectorAll('.subj-row'); if(rows.length === 0) return alert("Add at least one subject!"); let subj = []; rows.forEach(r => { const ins = r.querySelectorAll('input'); subj.push({ name: ins[0].value, date: ins[1].value, maxMarks: parseInt(ins[2].value), passMark: parseInt(ins[3].value) }); }); db.exams.push({ id: 'ex_'+Date.now(), name: document.getElementById('cExName').value, class: document.getElementById('cExClass').value, subjects: subj, marks: {}, isPublished: false }); window.saveDB(); window.showToast('Exam Created'); window.switchExamTab('view'); window.renderApp(); }
-        window.updateMarkSubj = function() { const exId = document.getElementById('mExId').value; const subSel = document.getElementById('mSubj'); document.getElementById('markEntryArea').classList.add('hidden'); if(!exId) { subSel.innerHTML = '<option value="">-Select Subject-</option>'; subSel.disabled = true; return; } const ex = db.exams.find(e => e.id === exId); subSel.innerHTML = '<option value="">-Select Subject-</option>' + ex.subjects.map(s => `<option value="${s.name}">${s.name} (Max: ${s.maxMarks}) | ${s.date}</option>`).join(''); subSel.disabled = false; }
-        window.validateMark = function(input, maxMark) { let val = input.value.trim().toUpperCase(); if(val !== '' && val !== 'AB') { let num = parseInt(val); if(isNaN(num) || num < 0 || num > maxMark) { alert("Error! Maximum mark is " + maxMark + ". Please enter a valid number or 'AB'."); input.value = ''; input.style.border = '2px solid red'; } else { input.style.border = ''; } } else { input.style.border = ''; } }
-        window.loadMarkEntry = function() { const exId = document.getElementById('mExId').value; const subj = document.getElementById('mSubj').value; const area = document.getElementById('markEntryArea'); if(!subj) { area.classList.add('hidden'); return; } const ex = db.exams.find(e => e.id === exId); const subInfo = ex.subjects.find(s => s.name === subj); const stds = db.students.filter(s => s.class === ex.class).sort((a,b)=>a.name.localeCompare(b.name)); let rows = stds.map(s => { let m = (ex.marks[s.admNo] && ex.marks[s.admNo][subj] !== undefined) ? ex.marks[s.admNo][subj] : ''; return `<tr class="border-b"><td class="p-4 font-bold">${s.name} (${s.admNo})</td><td class="p-4 text-right"><input type="text" data-adm="${s.admNo}" value="${m}" placeholder="Mark / AB" class="mark-input border p-2 rounded-lg w-24 text-center font-bold" onchange="window.validateMark(this, ${subInfo.maxMarks})"></td></tr>`; }).join(''); area.innerHTML = `<div class="p-4 bg-indigo-50 border-b flex justify-between items-center"><h4 class="font-bold">Enter Marks: ${subj} (Max ${subInfo.maxMarks})</h4><button onclick="window.saveMarks()" class="bg-indigo-600 text-white px-6 py-2 rounded-lg text-sm font-bold shadow">Save Marks</button></div><div class="max-h-96 overflow-y-auto"><table class="w-full text-left text-sm"><tbody>${rows}</tbody></table></div>`; area.classList.remove('hidden'); }
-        window.saveMarks = function() { const exId = document.getElementById('mExId').value; const subj = document.getElementById('mSubj').value; const ex = db.exams.find(e => e.id === exId); const subInfo = ex.subjects.find(s => s.name === subj); let hasError = false; document.querySelectorAll('.mark-input').forEach(inp => { const adm = inp.getAttribute('data-adm'); let val = inp.value.trim().toUpperCase(); if(!ex.marks[adm]) ex.marks[adm] = {}; if(val !== '') { if(val === 'AB') { ex.marks[adm][subj] = 'AB'; inp.style.border = ''; } else { let num = parseInt(val); if(isNaN(num) || num < 0 || num > subInfo.maxMarks) { inp.style.border = '2px solid red'; hasError = true; } else { inp.style.border = ''; ex.marks[adm][subj] = num; } } } else { delete ex.marks[adm][subj]; } }); if(hasError) return alert("Some marks are invalid (exceeds max mark)."); window.saveDB(); window.showToast('Marks Saved!'); }
-        window.printClassMarklist = function(exId) { const ex = db.exams.find(e => e.id === exId); const stds = db.students.filter(s => s.class === ex.class).sort((a,b)=>a.name.localeCompare(b.name)); let html = `<div class="header"><h2 class="title">KKHM ISLAMIC & ARTS COLLEGE</h2><p class="subtitle">Class Marklist</p></div><p style="font-weight:bold;margin-bottom:20px;">Class: ${ex.class} | Exam: ${ex.name}</p><table><tr><th>Adm No</th><th>Student Name</th>${ex.subjects.map(s=>`<th class="center">${s.name}<br><small>(Max: ${s.maxMarks}, Pass: ${s.passMark || 0})</small></th>`).join('')}<th class="center">Total</th><th class="center">%</th><th class="center">Rank</th></tr>${stds.map(s => { let tot = 0; let grandMax = 0; let mCols = ex.subjects.map(sub => { grandMax += sub.maxMarks; let m = (ex.marks[s.admNo] && ex.marks[s.admNo][sub.name] !== undefined) ? ex.marks[s.admNo][sub.name] : '-'; let isFail = (m !== '-' && m !== 'AB' && parseInt(m) < (sub.passMark || 0)); if(m !== '-' && m !== 'AB') tot += parseInt(m); return `<td class="center" style="${m === 'AB' || isFail ? 'color:red;font-weight:bold;' : ''}">${m}</td>`; }).join(''); let perc = grandMax > 0 && tot > 0 ? ((tot/grandMax)*100).toFixed(1) : '-'; let rank = window.getStudentRank(ex.id, s.admNo); return `<tr><td class="center">${s.admNo}</td><td style="font-weight:bold;">${s.name}</td>${mCols}<td class="center"><b>${tot}</b></td><td class="center font-bold">${perc}%</td><td class="center font-bold">${rank}</td></tr>`; }).join('')}</table>`; window.openPrintWindow(html, `Marklist_${ex.class}`); }
-        window.deleteExam = function(id) { if(confirm('Are you sure you want to delete this exam completely? All entered marks will be lost.')) { db.exams = db.exams.filter(e => e.id !== id); window.saveDB(); window.showToast('Exam Deleted', 'error'); window.renderApp(); } }
-        
-        window.editExam = function(id) { 
-            const ex = db.exams.find(e => e.id === id); if(!ex) return; 
-            document.getElementById('eExId').value = ex.id; 
-            document.getElementById('eExName').value = ex.name; 
-            const classes = [...new Set(db.students.map(s => s.class))].filter(Boolean).sort(); 
-            document.getElementById('eExClassSelect').innerHTML = `<option value="">--Select--</option>` + classes.map(c=>`<option value="${c}" ${c === ex.class ? 'selected' : ''}>${c}</option>`).join(''); 
-            const rowsContainer = document.getElementById('editSubjRows'); rowsContainer.innerHTML = ''; 
-            ex.subjects.forEach(sub => { 
-                const div = document.createElement('div'); div.className = "flex gap-2 items-center edit-subj-row bg-slate-50 p-2 rounded-lg border flex-wrap"; 
-                div.innerHTML = `<input type="hidden" class="orig-subj-name" value="${sub.name}"><input type="text" placeholder="Subject Name" required value="${sub.name}" class="new-subj-name flex-1 min-w-[150px] border p-2 rounded text-sm bg-white"><input type="date" required value="${sub.date}" class="subj-date border p-2 rounded text-sm bg-white"><input type="number" placeholder="Max" required value="${sub.maxMarks}" class="subj-max border p-2 rounded text-sm bg-white w-20"><input type="number" placeholder="Pass" required value="${sub.passMark || 0}" class="subj-pass border p-2 rounded text-sm bg-white w-20"><button type="button" onclick="this.parentElement.remove()" class="text-rose-500 hover:text-rose-700 p-2 transition"><i class="fas fa-trash"></i></button>`; 
-                rowsContainer.appendChild(div); 
-            }); 
-            document.getElementById('editExamModal').classList.remove('hidden'); document.getElementById('editExamModal').classList.add('flex'); 
-        }
+        window.exOpenModal = function(html, wide) {
+            window.exCloseModal();
+            const m = document.createElement('div');
+            m.id = 'exModal';
+            m.className = 'fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-3 backdrop-blur-sm';
+            m.innerHTML = `<div class="bg-slate-50 rounded-2xl shadow-2xl w-full ${wide ? 'max-w-5xl' : 'max-w-3xl'} max-h-[92vh] overflow-y-auto">${html}</div>`;
+            document.body.appendChild(m);
+            return m;
+        };
+        window.exCloseModal = function() { const m = document.getElementById('exModal'); if (m) m.remove(); };
 
-        window.addEditSubjRow = function() { 
-            const div = document.createElement('div'); div.className = "flex gap-2 items-center edit-subj-row bg-slate-50 p-2 rounded-lg border flex-wrap"; 
-            div.innerHTML = `<input type="hidden" class="orig-subj-name" value=""><input type="text" placeholder="Subject Name" required class="new-subj-name flex-1 min-w-[150px] border p-2 rounded text-sm bg-white"><input type="date" required class="subj-date border p-2 rounded text-sm bg-white"><input type="number" placeholder="Max" required class="subj-max border p-2 rounded text-sm bg-white w-20"><input type="number" placeholder="Pass" required class="subj-pass border p-2 rounded text-sm bg-white w-20"><button type="button" onclick="this.parentElement.remove()" class="text-rose-500 hover:text-rose-700 p-2 transition"><i class="fas fa-trash"></i></button>`; 
-            document.getElementById('editSubjRows').appendChild(div); 
-        }
-        
-        window.saveEditedExam = function(e) { 
-            e.preventDefault(); 
-            const id = document.getElementById('eExId').value; 
-            const ex = db.exams.find(e => e.id === id); 
-            const rows = document.querySelectorAll('.edit-subj-row'); 
-            if(rows.length === 0) return alert("Add at least one subject!"); 
-            
-            let newSubjects = []; let renameMap = {}; 
-            rows.forEach(r => { 
-                const orig = r.querySelector('.orig-subj-name').value; 
-                const name = r.querySelector('.new-subj-name').value.trim(); 
-                const date = r.querySelector('.subj-date').value; 
-                const max = parseInt(r.querySelector('.subj-max').value); 
-                const pass = parseInt(r.querySelector('.subj-pass').value) || 0; 
-                newSubjects.push({ name: name, date: date, maxMarks: max, passMark: pass }); 
-                if (orig && orig !== name) renameMap[orig] = name; 
-            }); 
+        window.editExam = function(id) {
+            const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            window.exOpenModal(`<div class="bg-amber-500 p-4 flex justify-between items-center text-white rounded-t-2xl"><h3 class="font-bold text-lg"><i class="fas fa-edit mr-2"></i>Edit Exam</h3><button type="button" onclick="window.exCloseModal()" class="text-2xl font-bold">&times;</button></div><div class="p-4">${window.exRenderForm(ex)}</div>`);
+            ex.subjects.forEach(s => window.addSubjRow('e', s));
+            window.exFormRefresh('e');
+        };
+        window.saveEditedExam = function(e) {
+            e.preventDefault();
+            const ex = db.exams.find(x => x.id === document.getElementById('eExId').value); if (!ex) return;
+            const hasCE = document.getElementById('eExCE').checked;
+            const { subs, renames, err } = window.exReadSubjects('e', hasCE);
+            if (err) return alert(err);
+            // CE switched off while CE marks exist → refuse (marks would be lost)
+            if (ex.hasCE && !hasCE) {
+                const hasCeMarks = Object.values(ex.marks || {}).some(row => Object.values(row || {}).some(v => v && typeof v === 'object' && v.ce !== null && v.ce !== undefined));
+                if (hasCeMarks) return alert('CE marks are already entered for this exam, so CE cannot be switched off. (CE മാർക്കുകൾ ചേർത്തതിനാൽ മാറ്റാൻ കഴിയില്ല)');
+            }
+            const removed = ex.subjects.filter(s => !subs.some(n => n.name === s.name) && !renames[s.name]);
+            const removedWithMarks = removed.filter(s => Object.values(ex.marks || {}).some(row => row && row[s.name] !== undefined));
+            if (removedWithMarks.length && !confirm(`Marks exist for: ${removedWithMarks.map(s => s.name).join(', ')}.\nThey will be hidden from marklists (kept in the record, not deleted). Continue?`)) return;
+            Object.keys(ex.marks || {}).forEach(adm => {
+                const row = ex.marks[adm] || {};
+                Object.keys(renames).forEach(o => { if (row[o] !== undefined) { row[renames[o]] = row[o]; delete row[o]; } });
+                // CE switched on: existing single marks become TE marks
+                if (!ex.hasCE && hasCE) Object.keys(row).forEach(k => { const v = row[k]; if (v !== null && typeof v !== 'object') row[k] = { ce: null, te: v }; });
+                // CE switched off (no CE marks): keep TE values
+                if (ex.hasCE && !hasCE) Object.keys(row).forEach(k => { const v = row[k]; if (v && typeof v === 'object') { if (v.te === null || v.te === undefined) delete row[k]; else row[k] = v.te; } });
+            });
+            ex.name = document.getElementById('eExName').value.trim();
+            ex.stream = document.getElementById('eExStream').value;
+            ex.examType = document.getElementById('eExType').value;
+            ex.semNo = ex.examType === 'semester' ? (parseInt(document.getElementById('eExSem').value) || null) : null;
+            ex.hasCE = hasCE;
+            ex.subjects = subs;
+            delete ex.needsReview;
+            window.saveDB();
+            window.exCloseModal();
+            window.showToast('Exam Updated Successfully');
+            window.renderApp();
+        };
+        window.exSyncRoster = function(id) {
+            const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            const add = window.exClassStudentsForYear(ex.class, ex.academicYear).filter(s => !window.exInRoster(ex, s.admNo));
+            if (!add.length) return window.showToast('All students of this class are already linked.', 'info');
+            if (!confirm(`Add ${add.length} student(s) to "${ex.name}"?\n\n${add.map(s => s.name + ' (' + s.admNo + ')').join('\n')}`)) return;
+            ex.roster = (ex.roster || []).concat(add.map(s => exAdm(s.admNo)));
+            window.saveDB();
+            window.exCloseModal();
+            window.showToast(add.length + ' student(s) added');
+            window.renderApp();
+        };
+        window.deleteExam = function(id) {
+            const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            const n = Object.keys(ex.marks || {}).filter(a => Object.keys(ex.marks[a] || {}).length).length;
+            if (n) {
+                const typed = prompt(`"${ex.name}" has marks for ${n} students. Deleting removes them permanently.\n\nTo confirm, type DELETE`);
+                if (typed !== 'DELETE') return;
+            } else if (!confirm(`Delete "${ex.name}"?`)) return;
+            db.exams = db.exams.filter(e => e.id !== id);
+            window.saveDB();
+            window.showToast('Exam Deleted', 'error');
+            window.renderApp();
+        };
 
-            if (Object.keys(renameMap).length > 0) { 
-                for (let admNo in ex.marks) { 
-                    for (let oldSubj in renameMap) { 
-                        if (ex.marks[admNo][oldSubj] !== undefined) { 
-                            ex.marks[admNo][renameMap[oldSubj]] = ex.marks[admNo][oldSubj]; 
-                            delete ex.marks[admNo][oldSubj]; 
-                        } 
-                    } 
-                } 
-            } 
-            
-            ex.name = document.getElementById('eExName').value; 
-            ex.class = document.getElementById('eExClassSelect').value; 
-            ex.subjects = newSubjects; 
-            
-            window.saveDB(); window.showToast('Exam Updated Successfully'); 
-            document.getElementById('editExamModal').classList.add('hidden'); document.getElementById('editExamModal').classList.remove('flex'); 
-            window.renderApp(); 
-        }
+        // ---------- Mark entry ----------
+        window.exRenderMarksPicker = function(list) {
+            const sel = window.exState.markExam;
+            const opts = list.slice().sort((a, b) => a.class.localeCompare(b.class) || a.name.localeCompare(b.name));
+            if (sel && !opts.some(e => e.id === sel)) { const x = db.exams.find(e => e.id === sel); if (x) opts.unshift(x); }
+            return `<div class="bg-white p-4 rounded-xl border flex flex-col md:flex-row gap-3 md:items-end">
+                <div class="flex-1"><label class="text-xs font-bold text-slate-500">Select Exam</label>
+                    <select id="mExId" onchange="window.exState.markExam=this.value; window.loadMarkEntry()" class="w-full border p-3 rounded-lg font-bold">
+                        <option value="">-Select Exam-</option>
+                        ${opts.map(e => `<option value="${e.id}" ${e.id === sel ? 'selected' : ''}>${exE(e.name)} — ${exE(e.class)} (${exE(e.academicYear)})</option>`).join('')}
+                    </select></div>
+            </div>`;
+        };
+        window.exMarkInput = function(adm, si, part, val, max) {
+            const v = val === null || val === undefined ? '' : val;
+            return `<input type="text" inputmode="decimal" data-adm="${exE(adm)}" data-si="${si}" data-part="${part}" data-max="${max}" value="${exE(v)}" placeholder="${part === 'ce' ? 'CE' : (part === 'te' ? 'TE' : '-')}" class="mk-in border p-1.5 rounded w-14 text-center font-bold text-sm" onchange="window.validateMark(this)" onkeydown="window.exMarkKey(event, this)">`;
+        };
+        window.loadMarkEntry = function() {
+            const area = document.getElementById('markEntryArea'); if (!area) return;
+            const sel = document.getElementById('mExId');
+            const ex = db.exams.find(e => e.id === (sel ? sel.value : window.exState.markExam));
+            if (!ex) { area.innerHTML = ''; return; }
+            const stds = window.exRosterStudents(ex);
+            const newcomers = ex.academicYear === db.settings.currentAcademicYear ? window.exClassStudentsForYear(ex.class, ex.academicYear).filter(s => !window.exInRoster(ex, s.admNo)) : [];
+            const head1 = ex.subjects.map(s => `<th class="p-2 text-center border-l" ${ex.hasCE ? 'colspan="2"' : ''}>${exE(s.name)}<div class="text-[10px] font-normal text-slate-500">${ex.hasCE ? `CE ${s.ceMax} + TE ${s.teMax}` : `Max ${s.teMax}`}${s.passMark ? ` · Pass ${s.passMark}` : ''}</div></th>`).join('');
+            const head2 = ex.hasCE ? `<tr class="bg-slate-50 text-[10px] uppercase text-slate-500"><th></th>${ex.subjects.map(() => '<th class="p-1 border-l">CE</th><th class="p-1">TE</th>').join('')}<th></th></tr>` : '';
+            const rows = stds.map((s, i) => {
+                const cells = ex.subjects.map((sub, si) => {
+                    const c = window.exGetCell(ex, s.admNo, sub.name);
+                    return ex.hasCE
+                        ? `<td class="p-1 text-center border-l">${window.exMarkInput(s.admNo, si, 'ce', c.ce, sub.ceMax)}</td><td class="p-1 text-center">${window.exMarkInput(s.admNo, si, 'te', c.te, sub.teMax)}</td>`
+                        : `<td class="p-1 text-center border-l">${window.exMarkInput(s.admNo, si, 'v', c.te, sub.teMax)}</td>`;
+                }).join('');
+                const sm = window.exStudentSummary(ex, s.admNo);
+                return `<tr class="border-b hover:bg-indigo-50/40"><td class="p-2 sticky left-0 bg-white z-10 min-w-[180px]"><span class="text-slate-400 text-xs mr-1">${i + 1}.</span><b>${exE(s.name)}</b><div class="text-[10px] text-slate-500">${exE(s.admNo)}${s.status === 'discontinued' ? ' · <span class="text-rose-600">Discontinued</span>' : ''}</div></td>${cells}<td class="p-2 text-center font-black text-indigo-700 border-l">${sm.any ? sm.total : '-'}</td></tr>`;
+            }).join('');
+            area.innerHTML = `
+                ${newcomers.length ? `<div class="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl p-3 text-xs font-bold flex flex-wrap items-center justify-between gap-2"><span>${newcomers.length} student(s) now in ${exE(ex.class)} are not linked to this exam: ${newcomers.map(s => exE(s.name)).join(', ')}</span><button onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg">Add them</button></div>` : ''}
+                <div class="bg-white rounded-xl border overflow-hidden">
+                    <div class="p-3 bg-indigo-50 border-b flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div><h4 class="font-black">${exE(ex.name)}</h4><p class="text-xs text-slate-600 font-bold">${exE(ex.class)} · ${exE(ex.academicYear)} · ${(EXAM_STREAMS[ex.stream] || {}).label} · ${ex.hasCE ? 'CE + TE' : 'TE only'} · ${stds.length} students</p></div>
+                        <div class="flex flex-wrap gap-2">
+                            <button onclick="window.exDownloadTemplate('${ex.id}')" class="bg-white border text-emerald-700 px-3 py-2 rounded-lg text-xs font-bold"><i class="fas fa-file-excel mr-1"></i>Excel Template</button>
+                            <label class="bg-white border text-indigo-700 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer"><i class="fas fa-upload mr-1"></i>Upload Excel / PDF<input type="file" accept=".xlsx,.xls,.csv,.pdf" class="hidden" onchange="window.exUploadMarks('${ex.id}', this)"></label>
+                            <button onclick="window.saveMarks()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2 rounded-lg text-xs font-bold shadow"><i class="fas fa-save mr-1"></i>Save Marks</button>
+                        </div>
+                    </div>
+                    <p class="px-3 py-2 text-[11px] text-slate-500 border-b">Type a mark or <b>AB</b> for absent. Leave empty if not yet entered. Use Enter / ↓ to move down. Uploaded marks appear here first — check them, then press <b>Save Marks</b>.</p>
+                    <div class="overflow-auto max-h-[65vh]"><table class="w-full text-left text-sm"><thead class="bg-slate-100 text-xs sticky top-0 z-20"><tr><th class="p-2 sticky left-0 bg-slate-100 z-30">Student</th>${head1}<th class="p-2 text-center border-l">Total</th></tr>${head2}</thead><tbody>${rows || `<tr><td class="p-6 text-center text-slate-400" colspan="99">No students linked to this exam.</td></tr>`}</tbody></table></div>
+                </div>`;
+        };
+        window.exMarkKey = function(ev, inp) {
+            if (ev.key !== 'Enter' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+            ev.preventDefault();
+            const all = [...document.querySelectorAll(`.mk-in[data-si="${inp.dataset.si}"][data-part="${inp.dataset.part}"]`)];
+            const i = all.indexOf(inp);
+            const next = all[ev.key === 'ArrowUp' ? i - 1 : i + 1];
+            if (next) { next.focus(); next.select(); }
+        };
+        window.exParseMark = function(raw, max) {
+            const v = String(raw === undefined || raw === null ? '' : raw).trim().toUpperCase();
+            if (v === '') return { ok: true, value: null };
+            if (v === 'AB' || v === 'A' || v === 'ABSENT') return { ok: true, value: 'AB' };
+            if (!/^\d+(\.\d+)?$/.test(v)) return { ok: false };
+            const n = parseFloat(v);
+            if (n < 0 || n > max) return { ok: false };
+            return { ok: true, value: n };
+        };
+        window.validateMark = function(input) {
+            const r = window.exParseMark(input.value, parseFloat(input.dataset.max));
+            input.style.border = r.ok ? '' : '2px solid #e11d48';
+            input.title = r.ok ? '' : 'Max mark is ' + input.dataset.max + ' (or AB)';
+            if (r.ok && r.value !== null) input.value = r.value;
+            return r.ok;
+        };
+        window.saveMarks = function() {
+            const ex = db.exams.find(e => e.id === (document.getElementById('mExId') || {}).value); if (!ex) return;
+            let bad = 0;
+            const next = {};
+            document.querySelectorAll('.mk-in').forEach(inp => {
+                const adm = inp.dataset.adm, sub = ex.subjects[+inp.dataset.si], part = inp.dataset.part;
+                const r = window.exParseMark(inp.value, parseFloat(inp.dataset.max));
+                if (!r.ok) { bad++; inp.style.border = '2px solid #e11d48'; return; }
+                next[adm] = next[adm] || {};
+                if (part === 'v') { if (r.value !== null) next[adm][sub.name] = r.value; }
+                else { next[adm][sub.name] = next[adm][sub.name] || { ce: null, te: null }; next[adm][sub.name][part] = r.value; }
+            });
+            if (bad) return alert(bad + ' mark(s) are invalid (more than max mark). Fix the red boxes and save again.');
+            Object.keys(next).forEach(adm => {
+                const row = Object.assign({}, ex.marks[adm] || {}); // keep marks of subjects no longer listed
+                ex.subjects.forEach(sub => {
+                    const v = next[adm][sub.name];
+                    const empty = v === undefined || (typeof v === 'object' && v !== null && v.ce === null && v.te === null);
+                    if (empty) delete row[sub.name]; else row[sub.name] = v;
+                });
+                if (Object.keys(row).length) ex.marks[adm] = row; else delete ex.marks[adm];
+            });
+            ex.updatedAt = new Date().toISOString();
+            window.saveDB();
+            window.showToast('Marks Saved!');
+            window.loadMarkEntry();
+        };
 
-        window.printStudentMarklist = function(admNo, exId) { const std = db.students.find(s => String(s.admNo).trim() === String(admNo).trim()); const ex = db.exams.find(e => e.id === exId); let totalMax=0, totalObt=0; const rows = ex.subjects.map(s => { totalMax+=s.maxMarks; const m=(ex.marks[std.admNo]&&ex.marks[std.admNo][s.name]!==undefined)?ex.marks[std.admNo][s.name]:'-'; let isFail = (m !== '-' && m !== 'AB' && parseInt(m) < (s.passMark || 0)); if(m!=='-' && m!=='AB') totalObt+=parseInt(m); return `<tr><td>${s.name}</td><td class="center">${s.date}</td><td class="center">${s.maxMarks}</td><td class="center">${s.passMark || 0}</td><td class="center" style="font-weight:bold;${m==='AB' || isFail ?'color:red;':''}">${m}</td></tr>`; }).join(''); const perc = totalMax > 0 && totalObt > 0 ? ((totalObt/totalMax)*100).toFixed(2) : '-'; const rank = window.getStudentRank(ex.id, std.admNo); const html = `<div class="header"><h2 class="title">KKHM ISLAMIC & ARTS COLLEGE</h2><p class="subtitle">STUDENT MARKLIST</p></div><table style="margin-bottom: 20px;"><tr><td><b>Student Name:</b> ${std.name}</td><td><b>Admission No:</b> ${std.admNo}</td></tr><tr><td><b>Class:</b> ${std.class}</td><td><b>Examination:</b> ${ex.name}</td></tr></table><table><tr><th>Subject</th><th class="center">Date</th><th class="center">Max Marks</th><th class="center">Pass Mark</th><th class="center">Obtained</th></tr>${rows}<tr><td colspan="4" style="text-align:right; font-weight:bold;">GRAND TOTAL:</td><td class="center" style="font-weight:bold; font-size:18px;">${totalObt} / ${totalMax}</td></tr></table><div style="display:flex; justify-content:space-between; margin-top:20px; border:2px solid #ccc; padding:15px; border-radius:10px;"><p style="margin:0; font-weight:bold; font-size:16px;">Overall Percentage: ${perc}%</p><p style="margin:0; font-weight:bold; font-size:16px; color:#d97706;">Class Rank: ${rank}</p></div>`; window.openPrintWindow(html, `Marklist_${std.name}`); }
+        // ---------- Excel template + upload (Excel / PDF) ----------
+        window.exColumns = function(ex) {
+            const cols = [];
+            ex.subjects.forEach((s, si) => {
+                if (ex.hasCE) { cols.push({ si, part: 'ce', label: s.name + ' CE', max: s.ceMax }); cols.push({ si, part: 'te', label: s.name + ' TE', max: s.teMax }); }
+                else cols.push({ si, part: 'v', label: s.name, max: s.teMax });
+            });
+            return cols;
+        };
+        window.exDownloadTemplate = function(id) {
+            if (typeof XLSX === 'undefined') return alert('Excel library is loading, please try again in a moment.');
+            const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            const cols = window.exColumns(ex);
+            const aoa = [[`${ex.name} | ${ex.class} | ${ex.academicYear}`], ['Sl', 'Adm No', 'Student Name', ...cols.map(c => `${c.label} (${c.max})`)]];
+            window.exRosterStudents(ex).forEach((s, i) => {
+                aoa.push([i + 1, s.admNo, s.name, ...cols.map(c => {
+                    const cell = window.exGetCell(ex, s.admNo, ex.subjects[c.si].name);
+                    const v = c.part === 'ce' ? cell.ce : cell.te;
+                    return v === null ? '' : v;
+                })]);
+            });
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            ws['!cols'] = [{ wch: 5 }, { wch: 10 }, { wch: 28 }, ...cols.map(() => ({ wch: 14 }))];
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, 'Marks');
+            XLSX.writeFile(wb, `Marks_${ex.class}_${ex.name}`.replace(/[^\w\-]+/g, '_') + '.xlsx');
+        };
+        const exNorm = s => String(s || '').toLowerCase().replace(/\(.*?\)/g, '').replace(/[^a-z0-9ഀ-ൿ؀-ۿ]+/g, '');
+        window.exLoadPdfJs = function() {
+            if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+            return new Promise((res, rej) => {
+                const sc = document.createElement('script');
+                sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+                sc.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; res(window.pdfjsLib); };
+                sc.onerror = () => rej(new Error('Could not load the PDF reader. Check internet.'));
+                document.head.appendChild(sc);
+            });
+        };
+        // Find which roster student a row/line belongs to: by admission number first, then by name.
+        window.exMatchStudent = function(stds, tokens, text) {
+            const t = tokens.map(x => exAdm(x).toUpperCase());
+            const byAdm = stds.filter(s => t.includes(exAdm(s.admNo).toUpperCase()));
+            const nt = exNorm(text);
+            const nameHit = s => { const w = String(s.name || '').trim().split(/\s+/)[0]; return exNorm(s.name) && (nt.includes(exNorm(s.name)) || (w.length > 2 && nt.includes(exNorm(w)))); };
+            if (byAdm.length === 1) return byAdm[0];
+            if (byAdm.length > 1) return byAdm.find(nameHit) || null;
+            const full = stds.filter(s => exNorm(s.name) && nt.includes(exNorm(s.name)));
+            return full.length === 1 ? full[0] : null;
+        };
+        window.exUploadMarks = async function(id, input) {
+            const file = input.files && input.files[0]; input.value = '';
+            const ex = db.exams.find(e => e.id === id); if (!ex || !file) return;
+            const stds = window.exRosterStudents(ex);
+            const cols = window.exColumns(ex);
+            const found = {};      // adm → { colIndex: raw }
+            const unmatched = [];
+            try {
+                if (/\.pdf$/i.test(file.name)) {
+                    const pdfjs = await window.exLoadPdfJs();
+                    const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+                    for (let p = 1; p <= pdf.numPages; p++) {
+                        const page = await pdf.getPage(p);
+                        const tc = await page.getTextContent();
+                        const lines = [];
+                        tc.items.forEach(it => {
+                            if (!it.str || !it.str.trim()) return;
+                            const y = it.transform[5], x = it.transform[4];
+                            let ln = lines.find(l => Math.abs(l.y - y) < 3);
+                            if (!ln) { ln = { y, items: [] }; lines.push(ln); }
+                            ln.items.push({ x, s: it.str });
+                        });
+                        lines.sort((a, b) => b.y - a.y).forEach(ln => {
+                            const text = ln.items.sort((a, b) => a.x - b.x).map(i => i.s).join(' ');
+                            const tokens = text.split(/\s+/).filter(Boolean);
+                            const s = window.exMatchStudent(stds, tokens, text);
+                            if (!s) { if (tokens.filter(x => /^\d+(\.\d+)?$/.test(x)).length >= cols.length) unmatched.push(text); return; }
+                            const admIdx = tokens.findIndex(x => exAdm(x).toUpperCase() === exAdm(s.admNo).toUpperCase());
+                            const after = admIdx >= 0 ? tokens.slice(admIdx + 1) : tokens;
+                            const vals = after.filter(x => /^(\d+(\.\d+)?|AB|A|ab|Ab|-)$/.test(x));
+                            const row = {};
+                            cols.forEach((c, i) => { if (vals[i] !== undefined && vals[i] !== '-') row[i] = vals[i]; });
+                            found[exAdm(s.admNo)] = row;
+                        });
+                    }
+                } else {
+                    if (typeof XLSX === 'undefined') return alert('Excel library is loading, please try again.');
+                    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+                    const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+                    const hi = aoa.findIndex(r => r.some(c => /adm|admission|name/i.test(String(c))));
+                    if (hi < 0) return alert('Could not find the header row (Adm No / Name). Please use the Excel Template.');
+                    const hdr = aoa[hi].map(exNorm);
+                    const admCol = hdr.findIndex(h => /^adm|admission|admno|regno/.test(h));
+                    const nameCol = hdr.findIndex(h => /name/.test(h));
+                    const colMap = cols.map(c => hdr.findIndex(h => h === exNorm(c.label)));
+                    if (colMap.every(i => i < 0)) return alert('No subject columns matched. Column headings must be the subject names' + (ex.hasCE ? ' with CE / TE (e.g. "' + cols[0].label + '")' : '') + '. Use the Excel Template.');
+                    aoa.slice(hi + 1).forEach(r => {
+                        if (!r.some(c => String(c).trim())) return;
+                        const adm = admCol >= 0 ? exAdm(r[admCol]) : '';
+                        let s = adm ? stds.find(x => exAdm(x.admNo).toUpperCase() === adm.toUpperCase()) : null;
+                        if (!s && nameCol >= 0) { const n = exNorm(r[nameCol]); s = stds.find(x => exNorm(x.name) === n); }
+                        if (!s) { unmatched.push(r.filter(c => String(c).trim()).join(' | ')); return; }
+                        const row = {};
+                        colMap.forEach((ci, i) => { if (ci >= 0 && String(r[ci]).trim() !== '') row[i] = String(r[ci]).trim(); });
+                        found[exAdm(s.admNo)] = row;
+                    });
+                }
+            } catch (e) {
+                console.error(e);
+                return alert('Could not read the file: ' + (e.message || e));
+            }
+            window.exShowUploadPreview(ex, cols, stds, found, unmatched, file.name);
+        };
+        window.exShowUploadPreview = function(ex, cols, stds, found, unmatched, fname) {
+            window.exPendingUpload = { exId: ex.id, found };
+            let bad = 0;
+            const rows = stds.map(s => {
+                const r = found[exAdm(s.admNo)];
+                if (!r) return `<tr class="bg-slate-50 text-slate-400"><td class="p-2">${exE(s.admNo)}</td><td class="p-2">${exE(s.name)}</td><td class="p-2 italic" colspan="${cols.length}">not found in file — existing marks kept</td></tr>`;
+                return `<tr class="border-b"><td class="p-2">${exE(s.admNo)}</td><td class="p-2 font-bold">${exE(s.name)}</td>${cols.map((c, i) => {
+                    const pr = window.exParseMark(r[i], c.max);
+                    if (!pr.ok) bad++;
+                    return `<td class="p-2 text-center ${pr.ok ? '' : 'bg-rose-100 text-rose-700 font-black'}">${r[i] === undefined ? '<span class="text-slate-300">·</span>' : exE(r[i])}</td>`;
+                }).join('')}</tr>`;
+            }).join('');
+            const n = Object.keys(found).length;
+            window.exOpenModal(`
+                <div class="bg-indigo-700 text-white p-4 rounded-t-2xl flex justify-between items-center"><h3 class="font-bold"><i class="fas fa-file-import mr-2"></i>Check uploaded marks — ${exE(fname)}</h3><button onclick="window.exCloseModal()" class="text-2xl font-bold">&times;</button></div>
+                <div class="p-4 space-y-3">
+                    <div class="grid grid-cols-3 gap-2 text-center text-xs font-bold">
+                        <div class="bg-emerald-50 border border-emerald-200 rounded-lg p-2">Matched<br><span class="text-xl">${n}/${stds.length}</span></div>
+                        <div class="bg-rose-50 border border-rose-200 rounded-lg p-2">Invalid marks<br><span class="text-xl">${bad}</span></div>
+                        <div class="bg-amber-50 border border-amber-200 rounded-lg p-2">Rows not matched<br><span class="text-xl">${unmatched.length}</span></div>
+                    </div>
+                    <p class="text-xs text-slate-600">Each row is matched to a student by <b>Admission No.</b> (or exact name). ${/\.pdf$/i.test(fname) ? 'For PDF, the numbers after the admission number are read in this order: <b>' + cols.map(c => exE(c.label)).join(' → ') + '</b>.' : ''} Red cells are above the max mark and will not be applied.</p>
+                    <div class="overflow-auto max-h-[45vh] border rounded-lg bg-white"><table class="w-full text-xs"><thead class="bg-slate-100 sticky top-0"><tr><th class="p-2 text-left">Adm</th><th class="p-2 text-left">Name</th>${cols.map(c => `<th class="p-2">${exE(c.label)}<br><span class="font-normal text-slate-500">max ${c.max}</span></th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>
+                    ${unmatched.length ? `<details class="text-xs bg-amber-50 border border-amber-200 rounded-lg p-2"><summary class="font-bold cursor-pointer">Rows in the file that did not match any student of this exam (${unmatched.length})</summary><ul class="mt-2 space-y-1 font-mono">${unmatched.slice(0, 50).map(u => `<li>${exE(u)}</li>`).join('')}</ul></details>` : ''}
+                    <div class="flex gap-2 justify-end">
+                        <button onclick="window.exCloseModal()" class="px-4 py-2 rounded-lg bg-slate-200 font-bold text-sm">Cancel</button>
+                        <button onclick="window.exApplyUpload()" ${n ? '' : 'disabled'} class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-bold text-sm disabled:opacity-50">Fill these marks into the table</button>
+                    </div>
+                </div>`, true);
+        };
+        window.exApplyUpload = function() {
+            const up = window.exPendingUpload; if (!up) return;
+            const ex = db.exams.find(e => e.id === up.exId); if (!ex) return;
+            const cols = window.exColumns(ex);
+            let filled = 0;
+            Object.keys(up.found).forEach(adm => {
+                cols.forEach((c, i) => {
+                    const raw = up.found[adm][i];
+                    if (raw === undefined) return;
+                    const pr = window.exParseMark(raw, c.max);
+                    if (!pr.ok) return;
+                    const inp = [...document.querySelectorAll(`.mk-in[data-si="${c.si}"][data-part="${c.part}"]`)].find(x => x.dataset.adm === adm);
+                    if (inp) { inp.value = pr.value === null ? '' : pr.value; inp.style.background = '#fef9c3'; filled++; }
+                });
+            });
+            window.exCloseModal();
+            window.showToast(`${filled} marks filled. Check (yellow) and press Save Marks.`, 'info');
+        };
+
+        // ---------- Student records (all years) ----------
+        window.exExamsForStudent = function(adm, onlyPublished) {
+            return (db.exams || []).filter(e => window.exInRoster(e, adm) && (!onlyPublished || e.isPublished));
+        };
+        window.exRenderRecordsTab = function() {
+            const stds = (db.students || []).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+            return `<div class="bg-white p-4 rounded-xl border flex flex-col md:flex-row gap-3 md:items-end">
+                    <div class="flex-1"><label class="text-xs font-bold text-slate-500">Student (all years, including passed-out)</label>
+                        <input list="exStdList" id="exHistSearch" value="${exE(window.exState.histAdm)}" onchange="window.exShowRecord(this.value.split(' — ')[0])" placeholder="Type name or admission no." class="w-full border p-3 rounded-lg font-bold">
+                        <datalist id="exStdList">${stds.map(s => `<option value="${exE(s.admNo)} — ${exE(s.name)} (${exE(s.class)})"></option>`).join('')}</datalist>
+                    </div></div>
+                <div id="exHistArea"></div>`;
+        };
+        window.exShowRecord = function(adm) {
+            adm = exAdm(adm);
+            window.exState.histAdm = adm;
+            const area = document.getElementById('exHistArea'); if (!area) return;
+            const std = (db.students || []).find(s => exAdm(s.admNo) === adm);
+            area.innerHTML = std ? window.renderStudentExamHistory(std, false) : (adm ? '<p class="text-center text-slate-400 p-6 bg-white rounded-xl border">Student not found.</p>' : '');
+        };
+        window.openStudentExamHistory = function(adm) {
+            const std = (db.students || []).find(s => exAdm(s.admNo) === exAdm(adm)); if (!std) return;
+            window.exOpenModal(`<div class="bg-[#022c22] text-white p-4 rounded-t-2xl flex justify-between items-center"><h3 class="font-bold"><i class="fas fa-file-alt mr-2"></i>Exam Records — ${exE(std.name)}</h3><button onclick="window.exCloseModal()" class="text-2xl font-bold">&times;</button></div><div class="p-4">${window.renderStudentExamHistory(std, false)}</div>`, true);
+        };
+        window.exResultTable = function(ex, adm) {
+            return `<table class="w-full text-left text-sm"><thead class="bg-slate-100 text-[11px] uppercase text-slate-500"><tr><th class="p-3">Subject</th>${ex.hasCE ? '<th class="p-3 text-center">CE</th><th class="p-3 text-center">TE</th>' : ''}<th class="p-3 text-center">Max</th><th class="p-3 text-center">Obtained</th></tr></thead><tbody>${ex.subjects.map(sub => {
+                const r = window.exCellResult(ex, adm, sub);
+                const f = v => v === null || v === undefined ? '-' : v;
+                return `<tr class="border-b"><td class="p-3 font-bold">${exE(sub.name)}${sub.date ? `<div class="text-[10px] text-slate-400 font-normal">${exE(sub.date)}</div>` : ''}</td>${ex.hasCE ? `<td class="p-3 text-center">${f(r.ce)}<span class="text-[10px] text-slate-400">/${sub.ceMax}</span></td><td class="p-3 text-center ${r.te === 'AB' ? 'text-rose-600 font-bold' : ''}">${f(r.te)}<span class="text-[10px] text-slate-400">/${sub.teMax}</span></td>` : ''}<td class="p-3 text-center text-slate-500">${r.max}${sub.passMark ? `<div class="text-[10px]">Pass ${sub.passMark}</div>` : ''}</td><td class="p-3 text-center font-black text-lg ${r.fail ? 'text-rose-600' : (r.entered ? 'text-[#064e3b]' : 'text-slate-300')}">${r.display}</td></tr>`;
+            }).join('')}</tbody></table>`;
+        };
+        window.renderStudentExamHistory = function(std, parentMode) {
+            window.migrateExamsV2();
+            const exams = window.exExamsForStudent(std.admNo, false);
+            if (!exams.length) return '<div class="text-center p-10 bg-white rounded-xl border text-slate-400 font-bold">No exams yet. (പരീക്ഷകളൊന്നും ഇല്ല)</div>';
+            const byYear = {};
+            exams.forEach(e => (byYear[e.academicYear] = byYear[e.academicYear] || []).push(e));
+            return `<div class="space-y-6">${Object.keys(byYear).sort(window.exYearSort).map(yr => {
+                const list = byYear[yr].sort((a, b) => (a.stream || '').localeCompare(b.stream || '') || String(a.createdAt || a.id).localeCompare(String(b.createdAt || b.id)));
+                const cls = list[0].class;
+                const anyPub = list.some(e => e.isPublished);
+                return `<div class="space-y-3">
+                    <div class="flex flex-wrap justify-between items-center gap-2 bg-slate-800 text-white rounded-xl px-4 py-3">
+                        <div><p class="text-[10px] uppercase tracking-wider text-slate-300 font-bold">Academic Year</p><p class="font-black">${exE(yr)} · ${exE(cls)}</p></div>
+                        ${(!parentMode || anyPub) ? `<button onclick="window.printStudentYearReport('${exE(std.admNo)}', '${exE(yr)}')" class="bg-white text-slate-800 px-3 py-2 rounded-lg text-xs font-bold"><i class="fas fa-print mr-1"></i>Print ${exE(yr)} Report</button>` : ''}
+                    </div>
+                    ${list.map(ex => {
+                        const st = EXAM_STREAMS[ex.stream] || EXAM_STREAMS.wafy;
+                        if (parentMode && !ex.isPublished) return `<div class="bg-white rounded-2xl border p-5 flex justify-between items-center"><div><h3 class="font-black">${exE(ex.name)}</h3><span class="text-[11px] font-bold px-2 py-0.5 rounded border ${st.badge}">${st.label}</span></div><span class="bg-amber-50 text-amber-700 font-bold px-3 py-2 rounded-lg border border-amber-200 text-xs"><i class="fas fa-lock mr-1"></i>Result Not Published</span></div>`;
+                        const sm = window.exStudentSummary(ex, std.admNo);
+                        const rank = window.getStudentRank(ex.id, std.admNo);
+                        return `<div class="bg-white rounded-2xl border shadow-sm overflow-hidden">
+                            <div class="bg-slate-50 p-4 border-b flex flex-wrap justify-between items-center gap-2">
+                                <div><h3 class="font-black text-lg">${exE(ex.name)}</h3><div class="flex flex-wrap gap-1.5 mt-1 text-[11px] font-bold"><span class="px-2 py-0.5 rounded border ${st.badge}">${st.label} · ${st.ml}</span><span class="px-2 py-0.5 rounded border bg-white">${exE(window.exTypeLabel(ex))}</span>${!parentMode && !ex.isPublished ? '<span class="px-2 py-0.5 rounded border bg-slate-100"><i class="fas fa-lock mr-1"></i>Not published</span>' : ''}</div></div>
+                                <button onclick="window.printStudentMarklist('${exE(std.admNo)}', '${ex.id}')" class="bg-white border shadow-sm text-[#064e3b] px-3 py-2 rounded-lg font-bold text-xs"><i class="fas fa-print mr-1"></i>Print / PDF</button>
+                            </div>
+                            <div class="overflow-x-auto">${window.exResultTable(ex, std.admNo)}</div>
+                            <div class="bg-[#022c22] text-white p-4 grid grid-cols-4 gap-2 divide-x divide-emerald-800 text-center font-bold">
+                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Total</span><span class="text-lg md:text-xl">${sm.any ? sm.total : '-'} / ${sm.max}</span></div>
+                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Percentage</span><span class="text-lg md:text-xl">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</span></div>
+                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Result</span><span class="text-sm md:text-base ${sm.result === 'FAILED' ? 'text-rose-300' : ''}">${sm.result}</span></div>
+                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Class Rank</span><span class="text-lg md:text-xl text-amber-400">${rank}</span></div>
+                            </div>
+                        </div>`;
+                    }).join('')}
+                </div>`;
+            }).join('')}</div>`;
+        };
+        window.renderParentExams = function(std) { return window.renderStudentExamHistory(std, true); };
+
+        // ---------- Printing ----------
+        const exPrintHeader = (title) => `<div class="header"><h2 class="title">KKHM ISLAMIC & ARTS COLLEGE</h2><p class="subtitle">${title}</p></div>`;
+        window.exPrintExamBlock = function(ex, std) {
+            const sm = window.exStudentSummary(ex, std.admNo);
+            const rank = window.getStudentRank(ex.id, std.admNo);
+            const f = v => v === null || v === undefined ? '-' : v;
+            const rows = ex.subjects.map(sub => {
+                const r = window.exCellResult(ex, std.admNo, sub);
+                return `<tr><td>${exE(sub.name)}</td>${ex.hasCE ? `<td class="center">${f(r.ce)} / ${sub.ceMax}</td><td class="center">${f(r.te)} / ${sub.teMax}</td>` : ''}<td class="center">${r.max}</td><td class="center">${sub.passMark || '-'}</td><td class="center" style="font-weight:bold;${r.fail ? 'color:red;' : ''}">${r.display}</td></tr>`;
+            }).join('');
+            return `<p style="font-weight:bold;margin:14px 0 6px;">${exE(ex.name)} <span style="font-weight:normal;">(${(EXAM_STREAMS[ex.stream] || {}).label || ''} · ${exE(window.exTypeLabel(ex))})</span></p>
+                <table><tr><th>Subject</th>${ex.hasCE ? '<th class="center">CE</th><th class="center">TE</th>' : ''}<th class="center">Max</th><th class="center">Pass</th><th class="center">Obtained</th></tr>${rows}
+                <tr><td colspan="${ex.hasCE ? 5 : 3}" style="text-align:right;font-weight:bold;">TOTAL</td><td class="center" style="font-weight:bold;">${sm.any ? sm.total : '-'} / ${sm.max}</td></tr></table>
+                <p style="margin:4px 0 0;font-size:12px;"><b>Percentage:</b> ${sm.perc !== null ? sm.perc.toFixed(2) + '%' : '-'} &nbsp; | &nbsp; <b>Result:</b> ${sm.result} &nbsp; | &nbsp; <b>Class Rank:</b> ${rank}</p>`;
+        };
+        window.exStudentInfoTable = (std, cls, yr, extra) => `<table style="margin-bottom:10px;"><tr><td><b>Student Name:</b> ${exE(std.name)}</td><td><b>Admission No:</b> ${exE(std.admNo)}</td></tr><tr><td><b>Class:</b> ${exE(cls)}</td><td><b>Academic Year:</b> ${exE(yr)}${extra ? ' &nbsp; | &nbsp; ' + extra : ''}</td></tr></table>`;
+        window.printStudentMarklist = function(admNo, exId) {
+            const std = db.students.find(s => exAdm(s.admNo) === exAdm(admNo));
+            const ex = db.exams.find(e => e.id === exId); if (!std || !ex) return;
+            const html = exPrintHeader('STUDENT MARKLIST') + window.exStudentInfoTable(std, ex.class, ex.academicYear) + window.exPrintExamBlock(ex, std) + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
+            window.openPrintWindow(html, `Marklist_${std.name}_${ex.name}`);
+        };
+        window.printStudentYearReport = function(admNo, year) {
+            const std = db.students.find(s => exAdm(s.admNo) === exAdm(admNo)); if (!std) return;
+            const parent = window.currentUser && window.currentUser.role === 'parent';
+            const list = window.exExamsForStudent(std.admNo, parent).filter(e => e.academicYear === year);
+            if (!list.length) return alert('No exams to print.');
+            const sect = (stream) => {
+                const l = list.filter(e => e.stream === stream);
+                return l.length ? `<h3 style="margin:18px 0 4px;border-bottom:2px solid #064e3b;color:#064e3b;">${EXAM_STREAMS[stream].label.toUpperCase()} SUBJECTS</h3>` + l.map(e => window.exPrintExamBlock(e, std)).join('') : '';
+            };
+            const html = exPrintHeader('ANNUAL PROGRESS REPORT') + window.exStudentInfoTable(std, list[0].class, year) + sect('wafy') + sect('arts') + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
+            window.openPrintWindow(html, `Report_${std.name}_${year}`);
+        };
+        window.printClassMarklist = function(exId) {
+            const ex = db.exams.find(e => e.id === exId); if (!ex) return;
+            const stds = window.exRosterStudents(ex);
+            const head = ex.subjects.map(s => ex.hasCE ? `<th class="center" colspan="3">${exE(s.name)}<br><small>CE ${s.ceMax} + TE ${s.teMax}</small></th>` : `<th class="center">${exE(s.name)}<br><small>Max ${s.teMax}${s.passMark ? ', Pass ' + s.passMark : ''}</small></th>`).join('');
+            const head2 = ex.hasCE ? `<tr><th></th><th></th>${ex.subjects.map(() => '<th class="center">CE</th><th class="center">TE</th><th class="center">Tot</th>').join('')}<th></th><th></th><th></th><th></th></tr>` : '';
+            const f = v => v === null || v === undefined ? '-' : v;
+            const body = stds.map(s => {
+                const sm = window.exStudentSummary(ex, s.admNo);
+                const cells = ex.subjects.map(sub => {
+                    const r = window.exCellResult(ex, s.admNo, sub);
+                    const st = r.fail ? 'color:red;font-weight:bold;' : '';
+                    return ex.hasCE ? `<td class="center">${f(r.ce)}</td><td class="center">${f(r.te)}</td><td class="center" style="font-weight:bold;${st}">${r.display}</td>` : `<td class="center" style="${st}">${r.display}</td>`;
+                }).join('');
+                return `<tr><td class="center">${exE(s.admNo)}</td><td style="font-weight:bold;">${exE(s.name)}</td>${cells}<td class="center"><b>${sm.any ? sm.total : '-'}</b></td><td class="center">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</td><td class="center">${sm.result}</td><td class="center"><b>${window.getStudentRank(ex.id, s.admNo)}</b></td></tr>`;
+            }).join('');
+            const html = exPrintHeader('CLASS MARKLIST') + `<p style="font-weight:bold;margin-bottom:12px;">Class: ${exE(ex.class)} | Academic Year: ${exE(ex.academicYear)} | Exam: ${exE(ex.name)} (${(EXAM_STREAMS[ex.stream] || {}).label} · ${ex.hasCE ? 'CE + TE' : 'TE'})</p><table style="font-size:11px;"><tr><th>Adm No</th><th>Student Name</th>${head}<th class="center">Total</th><th class="center">%</th><th class="center">Result</th><th class="center">Rank</th></tr>${head2}${body}</table>`;
+            window.openPrintWindow(html, `Marklist_${ex.class}_${ex.name}`);
+        };
 
         // 7. TEACHERS
         window.renderAdminTeachers = function() {
@@ -8241,24 +8993,6 @@
             `;
         }
 
-        window.renderParentExams = function(std) {
-            const clsExams = db.exams.filter(e => e.class === std.class); if(clsExams.length === 0) return '<div class="text-center p-10 bg-white rounded-xl border text-slate-400 font-bold">No exams created yet.</div>';
-            return `<div class="space-y-6">${clsExams.map(ex => { 
-                if (!ex.isPublished) { return `<div class="bg-white rounded-2xl border shadow-sm overflow-hidden p-8 text-center flex flex-col items-center justify-center"><h3 class="font-black text-2xl text-slate-800 mb-4">${ex.name}</h3><div class="bg-amber-50 text-amber-600 font-bold px-6 py-3 rounded-xl border border-amber-200 inline-flex items-center gap-2"><i class="fas fa-lock text-lg"></i> Result Not Published</div><p class="text-xs text-slate-400 mt-4">Marklist will be available here once the administration publishes it.</p></div>`; }
-                let totalMax = 0, totalObt = 0; 
-                const subRows = ex.subjects.map(s => { 
-                    totalMax += s.maxMarks; 
-                    const m = (ex.marks[std.admNo] && ex.marks[std.admNo][s.name] !== undefined) ? ex.marks[std.admNo][s.name] : '-'; 
-                    let isFail = (m !== '-' && m !== 'AB' && parseInt(m) < (s.passMark || 0));
-                    if(m !== '-' && m !== 'AB') totalObt += parseInt(m); 
-                    return `<tr><td class="p-4 border-b font-bold">${s.name}<br><span class="text-xs text-slate-400 font-normal">${s.date}</span></td><td class="p-4 border-b text-center text-slate-500">${s.maxMarks} <br><span class="text-[10px]">Pass: ${s.passMark||0}</span></td><td class="p-4 border-b text-center font-black text-lg ${isFail || m === 'AB' ? 'text-rose-600' : (m !== '-' ? 'text-[#064e3b]' : 'text-slate-400')}">${m}</td></tr>`; 
-                }).join(''); 
-                const perc = totalMax > 0 && totalObt > 0 ? ((totalObt/totalMax)*100).toFixed(1) : '-'; 
-                const rank = window.getStudentRank(ex.id, std.admNo);
-                return `<div class="bg-white rounded-2xl border shadow-sm overflow-hidden"><div class="bg-slate-50 p-5 border-b flex justify-between items-center"><h3 class="font-black text-xl">${ex.name}</h3><button onclick="window.printStudentMarklist('${std.admNo}', '${ex.id}')" class="bg-white border shadow-sm text-[#064e3b] px-4 py-2 rounded-lg font-bold text-sm"><i class="fas fa-print mr-1"></i> Print / PDF</button></div><table class="w-full text-left text-sm"><thead class="bg-slate-100 text-xs uppercase text-slate-500"><tr><th class="p-4">Subject & Date</th><th class="p-4 text-center">Max & Pass</th><th class="p-4 text-center">Obtained</th></tr></thead><tbody>${subRows}</tbody></table><div class="bg-[#022c22] text-white p-5 grid grid-cols-4 gap-2 divide-x divide-emerald-800 text-center font-bold"><div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Max</span><span class="text-xl md:text-2xl">${totalMax}</span></div><div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Obtained</span><span class="text-xl md:text-2xl">${totalObt}</span></div><div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Percentage</span><span class="text-xl md:text-2xl">${perc}%</span></div><div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Class Rank</span><span class="text-xl md:text-2xl text-amber-400">${rank}</span></div></div></div>` 
-            }).join('')}</div>`;
-        }
-
         window.renderParentLeaves = function(std) { return `<div class="bg-white rounded-2xl border shadow-sm p-8 mb-6 flex justify-between items-center ${std.leaveStatus === 'On Leave' ? 'bg-amber-50 border-amber-300' : ''}"><div><p class="text-sm font-bold text-slate-500 uppercase">Current Location Status</p><h3 class="text-3xl font-black ${std.leaveStatus === 'In Campus' ? 'text-emerald-600' : 'text-amber-600'} uppercase mt-2">${std.leaveStatus}</h3></div></div><div class="bg-white rounded-2xl border shadow-sm overflow-hidden"><div class="bg-slate-50 p-5 border-b font-black text-lg">Leave History</div><table class="w-full text-left text-sm"><thead class="bg-slate-100 text-xs uppercase text-slate-500"><tr><th class="p-4">Date Out</th><th class="p-4">Reason</th><th class="p-4">Date In</th></tr></thead><tbody class="divide-y divide-slate-100">${(std.leaveHistory||[]).slice().reverse().map(l => `<tr class="hover:bg-slate-50"><td class="p-4 font-mono text-rose-500 font-bold">${l.dateOut}</td><td class="p-4">${window.escHTML(l.reason)}</td><td class="p-4 font-mono text-emerald-600 font-bold">${l.dateIn || '<span class="text-amber-600 bg-amber-100 px-2 py-1 rounded">Pending Return</span>'}</td></tr>`).join('') || '<tr><td colspan="3" class="p-8 text-center text-slate-400">No leave history.</td></tr>'}</tbody></table></div>`; }
         window.renderParentDiscipline = function(std) { return `<div class="grid grid-cols-1 md:grid-cols-2 gap-6"><div class="bg-white rounded-2xl border border-emerald-200 shadow-sm"><div class="bg-emerald-50 p-5 border-b font-black text-emerald-800 text-lg">Achievements</div><div class="p-4 border-b bg-slate-50 flex flex-col gap-2"><input type="text" id="pNewAch" placeholder="Achievement Title..." class="border p-2.5 rounded-lg text-sm font-bold"><input type="text" id="pNewAchRem" placeholder="Remark (Optional)" class="border p-2.5 rounded-lg text-sm"><button onclick="window.parentAddAch()" class="bg-emerald-600 hover:bg-emerald-700 transition text-white px-4 py-2.5 rounded-lg text-sm font-bold shadow-sm">Save Achievement</button></div><div class="p-5 space-y-4">${(std.achievements||[]).map(a => `<div class="p-4 bg-white rounded-xl border border-emerald-100 shadow-sm"><p class="text-xs font-bold text-slate-400 bg-slate-50 inline-block px-2 py-1 rounded mb-1">${a.date}</p><p class="font-bold text-slate-800">${window.escHTML(a.note)}</p>${a.remark ? `<p class="text-xs text-slate-500 mt-1">Remark: ${window.escHTML(a.remark)}</p>` : ''}<p class="text-[10px] text-slate-400 mt-1">Added by: ${a.addedBy || 'Admin'}</p></div>`).join('') || '<p class="text-center py-6 text-slate-500 text-sm">No records.</p>'}</div></div><div class="bg-white rounded-2xl border border-rose-200 shadow-sm"><div class="bg-rose-50 p-5 border-b font-black text-rose-800 text-lg">Disciplinary Records</div><div class="p-5 space-y-4">${(std.disciplineRecords||[]).map(d => `<div class="p-4 bg-white rounded-xl border border-rose-100 shadow-sm"><p class="text-xs font-bold text-slate-400 bg-slate-50 inline-block px-2 py-1 rounded mb-1">${d.date}</p><p class="font-bold text-slate-800">${window.escHTML(d.note)}</p>${d.remark ? `<p class="text-xs text-slate-500 mt-1">Remark: ${window.escHTML(d.remark)}</p>` : ''}<p class="text-[10px] text-slate-400 mt-1">Added by: ${d.addedBy || 'Admin'}</p></div>`).join('') || '<p class="text-center py-6 text-slate-500 text-sm">No records.</p>'}</div></div></div>`; }
         window.renderParentFines = function(std) {
@@ -9904,6 +10638,7 @@
         }
 
         window.buildParentViews = function() {
+            if (window.migrateExamsV2) window.migrateExamsV2();
             const settings = {}, media = {};
             Object.keys(db.settings || {}).forEach(k => {
                 if (PV_HIDDEN_SETTINGS.includes(k)) return;
@@ -9928,11 +10663,13 @@
                 const { password, ...student } = s;
                 const adm = String(s.admNo).trim();
                 const fines = (db.fines || []).filter(f => String(f.admNo).trim() === adm);
-                const exams = (db.exams || []).filter(e => e.class === s.class).map(e => {
-                    const x = { id: e.id, name: e.name, class: e.class, isPublished: !!e.isPublished, subjects: [], marks: {} };
+                // Every exam this student sat, in any academic year (roster = students linked when the exam was created)
+                const exams = (db.exams || []).filter(e => window.exInRoster(e, adm)).map(e => {
+                    const x = { id: e.id, name: e.name, class: e.class, academicYear: e.academicYear || '', stream: e.stream || 'wafy', examType: e.examType || '', semNo: e.semNo || null, hasCE: !!e.hasCE, roster: [adm], createdAt: e.createdAt || '', isPublished: !!e.isPublished, subjects: [], marks: {} };
                     if (e.isPublished) {
                         x.subjects = e.subjects || [];
-                        if (e.marks && e.marks[s.admNo] !== undefined) x.marks[s.admNo] = e.marks[s.admNo];
+                        const mk = e.marks && (e.marks[adm] !== undefined ? e.marks[adm] : e.marks[s.admNo]);
+                        if (mk !== undefined) x.marks[adm] = mk;
                         x.rank = String(window.getStudentRank(e.id, s.admNo));
                     }
                     return x;
