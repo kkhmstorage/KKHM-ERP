@@ -5677,8 +5677,8 @@
         };
         const EXAM_TYPES = {
             wafy: [
-                { v: 'semester', l: 'Semester Exam', ml: 'സെമസ്റ്റർ പരീക്ഷ', ce: true },
-                { v: 'wafy_other', l: 'Other Wafy Exam', ml: 'മറ്റ് പരീക്ഷ', ce: true }
+                { v: 'semester', l: 'Semester Exam', ml: 'സെമസ്റ്റർ പരീക്ഷ' },
+                { v: 'wafy_other', l: 'Other Wafy Exam', ml: 'മറ്റ് പരീക്ഷ' }
             ],
             arts: [
                 { v: 'term1', l: '1st Term Exam', ml: 'ഒന്നാം ടേം', ce: false },
@@ -5686,14 +5686,45 @@
                 { v: 'annual', l: 'Annual Exam', ml: 'വാർഷിക പരീക്ഷ', ce: true }
             ]
         };
+        // CIC grading (from the Wafy semester result sheet). Below 40% = Fail.
+        const EX_PASS_PCT = 40;
+        const EX_GRADES = [
+            { min: 90, en: 'Excellent', ar: 'ممتاز' },
+            { min: 80, en: 'Very Good', ar: 'جيد جدا' },
+            { min: 60, en: 'Good', ar: 'جيد' },
+            { min: 50, en: 'Average', ar: 'مقبول' },
+            { min: 40, en: 'Below Average', ar: 'ضعيف' },
+            { min: 0, en: 'Fail', ar: 'راسب' }
+        ];
+        window.exGrade = p => p === null || p === undefined || isNaN(p) ? null : EX_GRADES.find(g => p >= g.min);
+        const EX_ROMAN = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
+        // Wafy course stage from the class name: Thamheediya 2 years, Aliya 4 years, PG 2 years.
+        // Semesters run inside each programme: year n → semesters 2n-1 and 2n.
+        window.exWafyStage = function(cls) {
+            const c = String(cls || '').toLowerCase();
+            let prog = null, year = null, m;
+            if (/plus\s*one|\+\s*1\b|thamhee?d\w*\s*-?\s*(1|i)\b|first\s*year/.test(c)) { prog = 'Thamheediya'; year = 1; }
+            else if (/plus\s*two|\+\s*2\b|thamhee?d\w*\s*-?\s*(2|ii)\b|second\s*year/.test(c)) { prog = 'Thamheediya'; year = 2; }
+            else if ((m = c.match(/aliy+a\D*(\d)/))) { prog = 'Aliya'; year = +m[1]; }
+            else if ((m = c.match(/\bpg\D*(\d)/))) { prog = 'PG'; year = +m[1]; }
+            if (!prog) return null;
+            const maxYear = { Thamheediya: 2, Aliya: 4, PG: 2 }[prog];
+            if (year < 1 || year > maxYear) return null;
+            return { prog, year, maxYear, sems: [year * 2 - 1, year * 2], maxSem: maxYear * 2 };
+        };
         const exAdm = a => String(a === undefined || a === null ? '' : a).trim();
         const exE = v => window.escHTML(v);
         const exCanManage = () => window.currentUser && (window.currentUser.role === 'admin' || window.currentUser.role === 'admin1');
         window.exTypeLabel = function(ex) {
             const t = (EXAM_TYPES[ex.stream] || []).find(x => x.v === ex.examType);
             let l = t ? t.l : (ex.examType || 'Exam');
-            if (ex.examType === 'semester' && ex.semNo) l = 'Semester ' + ex.semNo + ' Exam';
+            if (ex.examType === 'semester' && ex.semNo) l = 'Semester ' + (EX_ROMAN[ex.semNo] || ex.semNo) + ' Exam';
             return l;
+        };
+        window.exProgLabel = function(ex) {
+            if (ex.stream !== 'wafy') return '';
+            const st = window.exWafyStage(ex.class);
+            return st ? st.prog : '';
         };
         window.exYearSort = (a, b) => String(b).localeCompare(String(a));
 
@@ -5739,11 +5770,16 @@
                 ex.subjects.forEach(sub => {
                     if (sub.teMax === undefined) { sub.teMax = parseInt(sub.maxMarks) || 0; changed = true; }
                     if (sub.ceMax === undefined) { sub.ceMax = 0; changed = true; }
+                    // CE is now set per subject (older exams had one switch for the whole exam)
+                    if (sub.ce === undefined) { sub.ce = !!(ex.hasCE && (parseInt(sub.ceMax) || 0) > 0); changed = true; }
+                    if (sub.code === undefined) { sub.code = ''; changed = true; }
                     if (sub.passMark === undefined) { sub.passMark = 0; changed = true; }
                     if (sub.date === undefined) { sub.date = ''; changed = true; }
-                    const total = ex.hasCE ? (parseInt(sub.ceMax) || 0) + (parseInt(sub.teMax) || 0) : (parseInt(sub.teMax) || 0);
+                    const total = window.exSubMax(ex, sub);
                     if (sub.maxMarks !== total) { sub.maxMarks = total; changed = true; }
                 });
+                const anyCE = ex.subjects.some(s => s.ce);
+                if (ex.hasCE !== anyCE) { ex.hasCE = anyCE; changed = true; }
                 if (!Array.isArray(ex.roster)) {
                     // Students who already have marks in this exam + students of that class right now.
                     const set = new Set(Object.keys(ex.marks).map(exAdm).filter(Boolean));
@@ -5758,14 +5794,28 @@
             });
             return changed;
         };
-
         window.exInRoster = (ex, adm) => Array.isArray(ex.roster) && ex.roster.some(a => exAdm(a) === exAdm(adm));
         window.exRosterStudents = function(ex) {
             const byAdm = {};
             (db.students || []).forEach(s => { byAdm[exAdm(s.admNo)] = s; });
             return (ex.roster || []).map(a => byAdm[exAdm(a)]).filter(Boolean).sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
         };
-        window.exSubMax = (ex, sub) => ex.hasCE ? (parseInt(sub.ceMax) || 0) + (parseInt(sub.teMax) || 0) : (parseInt(sub.teMax) || 0);
+        // Per subject: does it have CE, does it have TE, its max and pass mark
+        window.exSubCE = (ex, sub) => !!sub.ce && (parseInt(sub.ceMax) || 0) > 0;
+        window.exSubTE = sub => (parseInt(sub.teMax) || 0) > 0;
+        window.exSubMax = (ex, sub) => (window.exSubCE(ex, sub) ? (parseInt(sub.ceMax) || 0) : 0) + (parseInt(sub.teMax) || 0);
+        // Wafy: always 40% of the subject total (CIC rule). Arts: the pass mark entered, else 40%.
+        window.exSubPass = function(ex, sub) {
+            const max = window.exSubMax(ex, sub);
+            const p = parseFloat(sub.passMark) || 0;
+            if (ex.stream !== 'wafy' && p > 0) return p;
+            return Math.ceil(max * EX_PASS_PCT / 100);
+        };
+        window.exCeCount = ex => (ex.subjects || []).filter(s => window.exSubCE(ex, s)).length;
+        window.exCeLabel = function(ex) {
+            const n = window.exCeCount(ex), all = (ex.subjects || []).length;
+            return n === 0 ? 'TE only' : (n === all ? 'CE + TE' : `CE in ${n} of ${all} subjects`);
+        };
 
         // One mark cell → { ce, te } with values number | 'AB' | null
         window.exGetCell = function(ex, adm, subName) {
@@ -5775,33 +5825,43 @@
             if (typeof raw === 'object') return { ce: raw.ce === undefined ? null : raw.ce, te: raw.te === undefined ? null : raw.te };
             return { ce: null, te: raw };
         };
-        // Total, absent and fail status of one subject for one student
+        // Total, absent and pass/fail of one subject for one student
         window.exCellResult = function(ex, adm, sub) {
             const c = window.exGetCell(ex, adm, sub.name);
+            const hasCE = window.exSubCE(ex, sub), hasTE = window.exSubTE(sub);
+            const ce = hasCE ? c.ce : null, te = hasTE ? c.te : null;
             const isNum = v => v !== null && v !== 'AB' && !isNaN(parseFloat(v));
-            const parts = ex.hasCE ? [c.ce, c.te] : [c.te];
+            const parts = [];
+            if (hasCE) parts.push(ce);
+            if (hasTE) parts.push(te);
             const entered = parts.some(v => v !== null);
-            const absent = c.te === 'AB';
+            const complete = parts.length > 0 && parts.every(v => v !== null);
+            const absent = hasTE ? te === 'AB' : ce === 'AB';
             let total = null;
             if (parts.some(isNum)) total = parts.filter(isNum).reduce((a, v) => a + parseFloat(v), 0);
             const max = window.exSubMax(ex, sub);
-            const fail = (absent && !ex.hasCE) || (total !== null && (parseFloat(sub.passMark) || 0) > 0 && total < parseFloat(sub.passMark)) || (absent && ex.hasCE);
+            const pass = window.exSubPass(ex, sub);
+            const fail = absent || (total !== null && total < pass);
             let display = '-';
             if (entered) display = absent && total === null ? 'AB' : (total === null ? '-' : String(+total.toFixed(2)));
-            return { ce: c.ce, te: c.te, total, absent, fail: entered && fail, entered, max, display };
+            return { ce, te, hasCE, hasTE, total, absent, fail: entered && fail, entered, complete, max, pass, display, status: !entered ? '-' : (fail ? 'F' : (complete ? 'P' : '-')) };
         };
         window.exStudentSummary = function(ex, adm) {
-            let total = 0, max = 0, any = false, failed = false, absentAll = true;
+            let total = 0, max = 0, ceT = 0, ceM = 0, teT = 0, teM = 0, any = false, failed = false, absentAll = true;
             ex.subjects.forEach(sub => {
                 const r = window.exCellResult(ex, adm, sub);
                 max += r.max;
+                if (r.hasCE) { ceM += parseInt(sub.ceMax) || 0; if (r.ce !== null && r.ce !== 'AB') ceT += parseFloat(r.ce) || 0; }
+                if (r.hasTE) { teM += parseInt(sub.teMax) || 0; if (r.te !== null && r.te !== 'AB') teT += parseFloat(r.te) || 0; }
                 if (r.entered) any = true;
                 if (r.total !== null) { total += r.total; absentAll = false; }
                 if (r.fail) failed = true;
             });
-            const complete = ex.subjects.every(sub => window.exCellResult(ex, adm, sub).entered);
+            const complete = ex.subjects.every(sub => window.exCellResult(ex, adm, sub).complete);
             const perc = max > 0 && any ? (total / max) * 100 : null;
-            return { total: +total.toFixed(2), max, any, perc, result: !any ? '-' : (failed ? 'FAILED' : (complete ? 'PASSED' : 'INCOMPLETE')), absentAll };
+            const grade = failed ? null : window.exGrade(perc);   // a failed student gets no grade
+            return { total: +total.toFixed(2), max, ceTotal: +ceT.toFixed(2), ceMax: ceM, teTotal: +teT.toFixed(2), teMax: teM, any, perc, grade,
+                result: !any ? '-' : (failed ? 'FAILED' : (complete ? 'PASSED' : 'INCOMPLETE')), absentAll };
         };
 
         window.getStudentRank = function(exId, admNo) {
@@ -5818,7 +5878,6 @@
             }
             return '-';
         };
-
         window.exFilter = window.exFilter || { year: '', cls: '', stream: '' };
         window.exState = window.exState || { tab: 'view', markExam: '', histAdm: '' };
 
@@ -5905,7 +5964,7 @@
                             <div class="flex flex-wrap gap-1.5 mt-1.5 text-[11px] font-bold">
                                 <span class="px-2 py-0.5 rounded border ${st.badge}">${st.label} · ${st.ml}</span>
                                 <span class="px-2 py-0.5 rounded border bg-slate-50">${exE(window.exTypeLabel(ex))}</span>
-                                <span class="px-2 py-0.5 rounded border ${ex.hasCE ? 'bg-violet-50 text-violet-700 border-violet-200' : 'bg-slate-50 text-slate-600'}">${ex.hasCE ? 'CE + TE' : 'TE only'}</span>
+                                <span class="px-2 py-0.5 rounded border ${ex.hasCE ? 'bg-violet-50 text-violet-700 border-violet-200' : 'bg-slate-50 text-slate-600'}">${exE(window.exCeLabel(ex))}</span>
                                 <span class="px-2 py-0.5 rounded border bg-slate-50">${ex.subjects.length} subjects</span>
                                 <span class="px-2 py-0.5 rounded border ${done === roster.length && roster.length ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'}">Marks: ${done}/${roster.length} students</span>
                             </div>
@@ -5940,7 +5999,7 @@
             const cur = db.settings.currentAcademicYear;
             const years = window.exYears();
             const stream = ex ? ex.stream : 'wafy';
-            const sameStream = (db.exams || []).filter(e => !ex || e.id !== ex.id);
+            const others = (db.exams || []).filter(e => !ex || e.id !== ex.id);
             return `
             <form onsubmit="window.${ex ? 'saveEditedExam' : 'saveExam'}(event)" class="bg-white p-5 sm:p-6 rounded-xl border shadow-sm space-y-5">
                 ${ex ? `<input type="hidden" id="eExId" value="${ex.id}">` : ''}
@@ -5950,8 +6009,8 @@
                         `<select required id="cExYear" onchange="window.exFormRefresh('c', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">${years.map(y => `<option value="${exE(y)}" ${y === cur ? 'selected' : ''}>${exE(y)}${y === cur ? ' (Current)' : ''}</option>`).join('')}</select>`}
                     </div>
                     <div><label class="text-xs font-bold text-slate-500">Class (ക്ലാസ്)</label>
-                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold">${exE(ex.class)}</div>` :
-                        `<select required id="cExClass" onchange="window.exFormRefresh('c')" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>`}
+                        ${ex ? `<div class="w-full border p-3 rounded-lg text-sm bg-slate-100 font-bold" id="eExClassName" data-cls="${exE(ex.class)}">${exE(ex.class)}</div>` :
+                        `<select required id="cExClass" onchange="window.exFormRefresh('c', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>`}
                     </div>
                     <div><label class="text-xs font-bold text-slate-500">Category (വിഭാഗം)</label>
                         <select required id="${p}ExStream" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold">
@@ -5962,28 +6021,26 @@
                     <div><label class="text-xs font-bold text-slate-500">Exam Type</label>
                         <select required id="${p}ExType" onchange="window.exFormRefresh('${p}', true)" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold" data-init="${ex ? exE(ex.examType) : ''}"></select>
                     </div>
-                    <div id="${p}ExSemWrap"><label class="text-xs font-bold text-slate-500">Semester No.</label>
-                        <input type="number" min="1" max="20" id="${p}ExSem" value="${ex && ex.semNo ? ex.semNo : ''}" oninput="window.exAutoName('${p}')" placeholder="e.g. 1" class="w-full border p-3 rounded-lg text-sm bg-slate-50">
+                    <div id="${p}ExSemWrap"><label class="text-xs font-bold text-slate-500">Semester</label>
+                        <select id="${p}ExSem" onchange="window.exAutoName('${p}')" data-init="${ex && ex.semNo ? ex.semNo : ''}" class="w-full border p-3 rounded-lg text-sm bg-slate-50 font-bold"></select>
+                        <p id="${p}ExStage" class="text-[11px] text-emerald-700 font-bold mt-1"></p>
                     </div>
                     <div><label class="text-xs font-bold text-slate-500">Exam Name (shown on marklists)</label>
                         <input required id="${p}ExName" value="${ex ? exE(ex.name) : ''}" oninput="this.dataset.touched='1'" ${ex ? 'data-touched="1"' : ''} class="w-full border p-3 rounded-lg text-sm bg-slate-50">
                     </div>
                 </div>
-                <label class="flex items-center gap-2 bg-violet-50 border border-violet-200 rounded-lg p-3 text-sm font-bold text-violet-900 cursor-pointer">
-                    <input type="checkbox" id="${p}ExCE" ${ex ? (ex.hasCE ? 'checked data-touched="1"' : 'data-touched="1"') : 'checked'} onchange="this.dataset.touched='1'; window.exFormRefresh('${p}')" class="w-4 h-4">
-                    <span>This exam has CE (Continuous Evaluation) + TE (Terminal Evaluation) marks</span>
-                </label>
-                <p id="${p}ExCEHint" class="text-[11px] text-slate-500 -mt-3"></p>
-                ${!ex ? `<div id="cExRosterInfo" class="text-xs font-bold bg-slate-50 border rounded-lg p-3"></div>` : `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"><span>${(ex.roster || []).length} students are linked to this exam.</span><button type="button" onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg text-indigo-700"><i class="fas fa-user-plus mr-1"></i>Add students who joined ${exE(ex.class)} later</button></div>`}
+                <p id="${p}ExCEHint" class="text-[11px] font-bold bg-violet-50 border border-violet-200 text-violet-900 rounded-lg p-2.5"></p>
+                <div id="${p}ExStudents"></div>
                 <div class="border p-4 rounded-xl bg-slate-50">
                     <div class="flex flex-wrap gap-2 justify-between items-center mb-3">
                         <h5 class="font-bold text-sm">Subjects (വിഷയങ്ങൾ)</h5>
                         <div class="flex flex-wrap gap-2">
-                            ${sameStream.length ? `<select onchange="if(this.value){window.exCopySubjects('${p}', this.value); this.value='';}" class="text-xs border rounded-lg p-1.5 bg-white font-bold"><option value="">Copy subjects from…</option>${sameStream.slice().sort((a, b) => window.exYearSort(a.academicYear, b.academicYear)).map(e => `<option value="${e.id}">${exE(e.name)} — ${exE(e.class)} ${exE(e.academicYear)}</option>`).join('')}</select>` : ''}
+                            <label class="text-xs bg-white border text-emerald-700 px-3 py-1.5 rounded-lg font-bold cursor-pointer" title="Read codes, titles and CE/TE max marks from a CIC result PDF"><i class="fas fa-file-pdf mr-1"></i>Subjects from CIC result PDF<input type="file" accept=".pdf" class="hidden" onchange="window.exImportSubjectsPdf('${p}', this)"></label>
+                            ${others.length ? `<select onchange="if(this.value){window.exCopySubjects('${p}', this.value); this.value='';}" class="text-xs border rounded-lg p-1.5 bg-white font-bold"><option value="">Copy subjects from…</option>${others.slice().sort((a, b) => window.exYearSort(a.academicYear, b.academicYear)).map(e => `<option value="${e.id}">${exE(e.name)} — ${exE(e.class)} ${exE(e.academicYear)}</option>`).join('')}</select>` : ''}
                             <button type="button" onclick="window.addSubjRow('${p}')" class="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg shadow font-bold">+ Add Subject</button>
                         </div>
                     </div>
-                    <div class="hidden sm:flex gap-2 text-[10px] font-black uppercase text-slate-400 px-2 mb-1"><span class="flex-1">Subject</span><span class="w-36">Date (optional)</span><span class="w-20 ce-col-${p}">CE Max</span><span class="w-20">TE Max</span><span class="w-20">Pass (total)</span><span class="w-8"></span></div>
+                    <div class="hidden sm:flex gap-2 text-[10px] font-black uppercase text-slate-400 px-2 mb-1"><span class="w-24">Code</span><span class="flex-1">Subject</span><span class="w-32">Date (optional)</span><span class="w-16 text-center">CE?</span><span class="w-16">CE Max</span><span class="w-16">TE Max</span><span class="w-20">Pass</span><span class="w-8"></span></div>
                     <div id="${p}SubjRows" class="space-y-2"></div>
                 </div>
                 <div class="flex gap-3">
@@ -5992,68 +6049,101 @@
                 </div>
             </form>`;
         };
-        window.exFormRefresh = function(p, typeChanged) {
+        window.exFormClass = p => p === 'c' ? (document.getElementById('cExClass') || {}).value : ((document.getElementById('eExClassName') || { dataset: {} }).dataset.cls);
+        window.exFormYear = p => p === 'c' ? (document.getElementById('cExYear') || {}).value : ((db.exams.find(e => e.id === (document.getElementById('eExId') || {}).value) || {}).academicYear);
+        window.exFormRefresh = function(p, changed) {
             const streamEl = document.getElementById(p + 'ExStream'); if (!streamEl) return;
             const stream = streamEl.value;
-            const typeEl = document.getElementById(p + 'ExType');
-            const prev = typeEl.value || typeEl.dataset.init;
-            const types = EXAM_TYPES[stream];
-            typeEl.innerHTML = types.map(t => `<option value="${t.v}">${t.l} (${t.ml})</option>`).join('');
-            typeEl.value = types.some(t => t.v === prev) ? prev : types[0].v;
-            typeEl.dataset.init = '';
-            const t = types.find(x => x.v === typeEl.value);
-            const ceEl = document.getElementById(p + 'ExCE');
-            if (typeChanged && !ceEl.dataset.touched) ceEl.checked = t.ce;
-            document.getElementById(p + 'ExCEHint').textContent = stream === 'wafy'
-                ? 'Wafy semester exams normally have both CE and TE.'
-                : 'Arts: CE + TE only for the Annual exam. Term exams have TE only (no CE).';
-            document.getElementById(p + 'ExSemWrap').classList.toggle('hidden', typeEl.value !== 'semester');
-            document.querySelectorAll('.ce-col-' + p).forEach(el => el.classList.toggle('hidden', !ceEl.checked));
             if (p === 'c') {
                 const yEl = document.getElementById('cExYear'), cEl = document.getElementById('cExClass');
                 const prevCls = cEl.value;
                 const classes = window.exClassesForYear(yEl.value);
                 cEl.innerHTML = '<option value="">--Select class--</option>' + classes.map(c => `<option value="${exE(c)}">${exE(c)}</option>`).join('');
                 if (classes.includes(prevCls)) cEl.value = prevCls;
-                const n = cEl.value ? window.exClassStudentsForYear(cEl.value, yEl.value).length : 0;
-                document.getElementById('cExRosterInfo').innerHTML = cEl.value
-                    ? `<i class="fas fa-users text-indigo-600 mr-1"></i>${n} students of <b>${exE(cEl.value)}</b> in <b>${exE(yEl.value)}</b> will be linked to this exam. Their marks stay with them even after promotion.`
-                    : (classes.length ? 'Select a class.' : `No class records found for ${exE(yEl.value)}.`);
-                if (!document.querySelector('#cSubjRows .subj-row')) window.addSubjRow('c');
             }
+            const cls = window.exFormClass(p), year = window.exFormYear(p);
+            const typeEl = document.getElementById(p + 'ExType');
+            const prev = typeEl.value || typeEl.dataset.init;
+            const types = EXAM_TYPES[stream];
+            typeEl.innerHTML = types.map(t => `<option value="${t.v}">${t.l} (${t.ml})</option>`).join('');
+            typeEl.value = types.some(t => t.v === prev) ? prev : types[0].v;
+            typeEl.dataset.init = '';
+            // Semester list from the class: Thamheediya 2 yrs (Sem I–IV), Aliya 4 yrs (I–VIII), PG 2 yrs (I–IV)
+            const semWrap = document.getElementById(p + 'ExSemWrap'), semEl = document.getElementById(p + 'ExSem');
+            const isSem = stream === 'wafy' && typeEl.value === 'semester';
+            semWrap.classList.toggle('hidden', !isSem);
+            const st = window.exWafyStage(cls);
+            const prevSem = parseInt(semEl.value || semEl.dataset.init) || null;
+            const maxSem = st ? st.maxSem : 8;
+            semEl.innerHTML = Array.from({ length: maxSem }, (_, i) => i + 1).map(n => `<option value="${n}">Semester ${EX_ROMAN[n]}${st && st.sems.includes(n) ? ' ✓' : ''}</option>`).join('');
+            semEl.value = prevSem && prevSem <= maxSem && !changed ? prevSem : (st ? st.sems[0] : (prevSem || 1));
+            if (prevSem && semEl.dataset.init && !changed) semEl.value = prevSem;
+            semEl.dataset.init = '';
+            document.getElementById(p + 'ExStage').textContent = st ? `${st.prog} — Year ${st.year} of ${st.maxYear} (Semester ${EX_ROMAN[st.sems[0]]} / ${EX_ROMAN[st.sems[1]]})` : (cls ? 'Course year not found from the class name — choose the semester.' : '');
+            // CE per subject
+            const artsCE = stream === 'arts' ? !!(types.find(t => t.v === typeEl.value) || {}).ce : null;
+            document.getElementById(p + 'ExCEHint').innerHTML = stream === 'wafy'
+                ? '<i class="fas fa-info-circle mr-1"></i>Wafy: tick <b>CE?</b> only for the subjects that have CE marks. Pass mark is set automatically: 40% of each subject\'s total (CIC rule). (CE ഉള്ള വിഷയങ്ങൾക്ക് മാത്രം ടിക് ചെയ്യുക)'
+                : (artsCE ? '<i class="fas fa-info-circle mr-1"></i>Arts Annual exam: CE + TE. Untick CE? for any subject without CE.' : '<i class="fas fa-info-circle mr-1"></i>Arts term exam: TE only (no CE).');
+            document.querySelectorAll('#' + p + 'SubjRows .subj-row').forEach(r => window.exRowRefresh(p, r, changed ? artsCE : null));
+            if (p === 'c' && !document.querySelector('#cSubjRows .subj-row')) window.addSubjRow('c');
+            window.exRenderStudentPicker(p);
             window.exAutoName(p);
+        };
+        // Enable / disable the CE and pass boxes of one subject row
+        window.exRowRefresh = function(p, row, forceCE) {
+            const stream = document.getElementById(p + 'ExStream').value;
+            const type = document.getElementById(p + 'ExType').value;
+            const ceBox = row.querySelector('.s-ceon'), ceMax = row.querySelector('.s-ce'), pass = row.querySelector('.s-pass');
+            const termNoCE = stream === 'arts' && !(EXAM_TYPES.arts.find(t => t.v === type) || {}).ce;
+            if (termNoCE) { ceBox.checked = false; ceBox.disabled = true; }
+            else { ceBox.disabled = false; if (forceCE !== null && forceCE !== undefined && !row.dataset.loaded) ceBox.checked = forceCE; }
+            ceMax.disabled = !ceBox.checked;
+            ceMax.classList.toggle('opacity-30', !ceBox.checked);
+            if (!ceBox.checked) ceMax.value = '';
+            if (stream === 'wafy') { pass.value = ''; pass.disabled = true; pass.placeholder = '40% auto'; }
+            else { pass.disabled = false; pass.placeholder = '40% auto'; }
         };
         window.exAutoName = function(p) {
             const nameEl = document.getElementById(p + 'ExName'); if (!nameEl || nameEl.dataset.touched) return;
             const stream = document.getElementById(p + 'ExStream').value;
             const type = document.getElementById(p + 'ExType').value;
             const sem = (document.getElementById(p + 'ExSem') || {}).value;
-            const yr = p === 'c' ? document.getElementById('cExYear').value : '';
-            const fake = { stream, examType: type, semNo: sem };
-            nameEl.value = (stream === 'arts' ? 'Arts ' : 'Wafy ') + window.exTypeLabel(fake) + (yr ? ' ' + yr : '');
+            const yr = window.exFormYear(p) || '';
+            const st = window.exWafyStage(window.exFormClass(p));
+            const fake = { stream, examType: type, semNo: parseInt(sem) || null };
+            nameEl.value = (stream === 'arts' ? 'Arts ' : (st ? st.prog + ' ' : 'Wafy ')) + window.exTypeLabel(fake) + (yr ? ' ' + yr : '');
         };
         window.addSubjRow = function(p, sub, isCopy) {
             p = p || 'c';
             const box = document.getElementById(p + 'SubjRows'); if (!box) return;
             const div = document.createElement('div');
             div.className = 'flex gap-2 items-center subj-row bg-white p-2 rounded-lg border flex-wrap';
-            const ce = document.getElementById(p + 'ExCE');
+            if (sub) div.dataset.loaded = '1';
+            const streamEl = document.getElementById(p + 'ExStream');
+            const typeEl = document.getElementById(p + 'ExType');
+            const defCE = sub ? !!sub.ce : (streamEl && streamEl.value === 'arts' && typeEl && (EXAM_TYPES.arts.find(t => t.v === typeEl.value) || {}).ce);
             div.innerHTML = `<input type="hidden" class="orig-subj-name" value="${sub && !isCopy ? exE(sub.name) : ''}">
+                <input type="text" placeholder="Code" value="${sub && sub.code ? exE(sub.code) : ''}" class="s-code w-24 border p-2 rounded text-sm uppercase">
                 <input type="text" placeholder="Subject Name" required value="${sub ? exE(sub.name) : ''}" class="s-name flex-1 min-w-[150px] border p-2 rounded text-sm">
-                <input type="date" value="${sub && sub.date ? exE(sub.date) : ''}" class="s-date w-36 border p-2 rounded text-sm">
-                <input type="number" min="0" placeholder="CE" value="${sub ? (sub.ceMax || '') : ''}" class="s-ce w-20 border p-2 rounded text-sm ce-col-${p} ${ce && !ce.checked ? 'hidden' : ''}">
-                <input type="number" min="1" placeholder="TE" required value="${sub ? (sub.teMax || '') : ''}" class="s-te w-20 border p-2 rounded text-sm">
-                <input type="number" min="0" placeholder="Pass" value="${sub ? (sub.passMark || '') : ''}" class="s-pass w-20 border p-2 rounded text-sm">
+                <input type="date" value="${sub && sub.date ? exE(sub.date) : ''}" class="s-date w-32 border p-2 rounded text-sm">
+                <label class="w-16 flex items-center justify-center gap-1 text-[11px] font-bold text-violet-700 cursor-pointer" title="This subject has CE marks"><input type="checkbox" class="s-ceon w-4 h-4" ${defCE ? 'checked' : ''} onchange="window.exRowRefresh('${p}', this.closest('.subj-row'))">CE?</label>
+                <input type="number" min="0" placeholder="CE" value="${sub && sub.ce ? (sub.ceMax || '') : ''}" class="s-ce w-16 border p-2 rounded text-sm">
+                <input type="number" min="0" placeholder="TE" value="${sub ? (sub.teMax === 0 ? '0' : (sub.teMax || '')) : ''}" class="s-te w-16 border p-2 rounded text-sm">
+                <input type="number" min="0" placeholder="40% auto" value="${sub && sub.passMark ? sub.passMark : ''}" class="s-pass w-20 border p-2 rounded text-sm">
                 <button type="button" onclick="this.parentElement.remove()" class="text-rose-500 p-2 w-8"><i class="fas fa-trash"></i></button>`;
             box.appendChild(div);
+            if (streamEl) window.exRowRefresh(p, div, null);
+            delete div.dataset.loaded;
         };
         window.exCopySubjects = function(p, fromId) {
             const src = db.exams.find(e => e.id === fromId); if (!src) return;
             const box = document.getElementById(p + 'SubjRows');
             box.querySelectorAll('.subj-row').forEach(r => { if (!r.querySelector('.s-name').value.trim()) r.remove(); });
-            src.subjects.forEach(s => window.addSubjRow(p, { name: s.name, ceMax: s.ceMax, teMax: s.teMax, passMark: s.passMark, date: '' }, true));
+            src.subjects.forEach(s => window.addSubjRow(p, { code: s.code, name: s.name, ce: window.exSubCE(src, s), ceMax: s.ceMax, teMax: s.teMax, passMark: src.stream === 'arts' ? s.passMark : 0, date: '' }, true));
         };
-        window.exReadSubjects = function(p, hasCE) {
+        window.exReadSubjects = function(p) {
+            const stream = document.getElementById(p + 'ExStream').value;
             const rows = document.querySelectorAll('#' + p + 'SubjRows .subj-row');
             const subs = [], renames = {}, seen = new Set();
             let err = '';
@@ -6062,10 +6152,16 @@
                 if (!name) return;
                 if (seen.has(name.toLowerCase())) err = `Subject "${name}" is added twice.`;
                 seen.add(name.toLowerCase());
-                const ceMax = hasCE ? (parseInt(r.querySelector('.s-ce').value) || 0) : 0;
+                const ce = r.querySelector('.s-ceon').checked;
+                const ceMax = ce ? (parseInt(r.querySelector('.s-ce').value) || 0) : 0;
                 const teMax = parseInt(r.querySelector('.s-te').value) || 0;
-                if (teMax <= 0) err = `Enter the TE max mark for "${name}".`;
-                const sub = { name, date: r.querySelector('.s-date').value || '', ceMax, teMax, maxMarks: ceMax + teMax, passMark: parseInt(r.querySelector('.s-pass').value) || 0 };
+                if (ce && ceMax <= 0) err = `Enter the CE max mark for "${name}" (or untick CE?).`;
+                if (teMax <= 0 && !ce) err = `Enter the TE max mark for "${name}".`;
+                const sub = {
+                    code: r.querySelector('.s-code').value.trim().toUpperCase(), name, date: r.querySelector('.s-date').value || '',
+                    ce, ceMax, teMax, maxMarks: ceMax + teMax,
+                    passMark: stream === 'wafy' ? 0 : (parseInt(r.querySelector('.s-pass').value) || 0)
+                };
                 subs.push(sub);
                 const orig = r.querySelector('.orig-subj-name').value;
                 if (orig && orig !== name) renames[orig] = name;
@@ -6073,30 +6169,83 @@
             if (!subs.length) err = err || 'Add at least one subject!';
             return { subs, renames, err };
         };
+
+        // Wafy: tick the students (off-course) who sit this exam. Arts: the whole class.
+        window.exRenderStudentPicker = function(p) {
+            const box = document.getElementById(p + 'ExStudents'); if (!box) return;
+            const stream = document.getElementById(p + 'ExStream').value;
+            const cls = window.exFormClass(p), year = window.exFormYear(p);
+            const ex = p === 'e' ? db.exams.find(e => e.id === document.getElementById('eExId').value) : null;
+            if (!cls) { box.innerHTML = '<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3">Select a class.</div>'; return; }
+            let stds = window.exClassStudentsForYear(cls, year);
+            if (ex) window.exRosterStudents(ex).forEach(s => { if (!stds.some(x => exAdm(x.admNo) === exAdm(s.admNo))) stds.push(s); });
+            stds = stds.slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+            if (stream !== 'wafy') {
+                box.innerHTML = ex
+                    ? `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"><span>${(ex.roster || []).length} students are linked to this exam.</span><button type="button" onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg text-indigo-700"><i class="fas fa-user-plus mr-1"></i>Add students who joined ${exE(ex.class)} later</button></div>`
+                    : `<div class="text-xs font-bold bg-slate-50 border rounded-lg p-3"><i class="fas fa-users text-indigo-600 mr-1"></i>All ${stds.length} students of <b>${exE(cls)}</b> in <b>${exE(year)}</b> will be linked to this exam. Their marks stay with them even after promotion.</div>`;
+                return;
+            }
+            const sel = ex ? new Set((ex.roster || []).map(exAdm)) : new Set(stds.filter(s => s.wafyOffCourse === true).map(s => exAdm(s.admNo)));
+            box.innerHTML = `<div class="border border-emerald-200 bg-emerald-50/50 rounded-xl p-4">
+                <div class="flex flex-wrap justify-between items-center gap-2 mb-2">
+                    <div><h5 class="font-bold text-sm text-emerald-900"><i class="fas fa-user-check mr-1"></i>Off-course students sitting this Wafy exam (ഓഫ് കോഴ്സ് വിദ്യാർത്ഥികൾ)</h5>
+                    <p class="text-[11px] text-slate-600">Tick the students. Marks can be entered only for them. Your ticks are remembered for the next Wafy exam.</p></div>
+                    <div class="flex gap-2 text-xs font-bold"><span id="${p}PickCount" class="px-2 py-1"></span>
+                        <button type="button" onclick="document.querySelectorAll('#${p}ExStudents .ex-pick').forEach(c=>c.checked=true); window.exPickCount('${p}')" class="bg-white border px-2 py-1 rounded-lg">Tick all</button>
+                        <button type="button" onclick="document.querySelectorAll('#${p}ExStudents .ex-pick').forEach(c=>c.checked=false); window.exPickCount('${p}')" class="bg-white border px-2 py-1 rounded-lg">Clear</button></div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1 max-h-60 overflow-y-auto">${stds.map(s => `<label class="flex items-center gap-2 bg-white border rounded-lg px-2 py-1.5 text-xs cursor-pointer"><input type="checkbox" class="ex-pick w-4 h-4" value="${exE(s.admNo)}" ${sel.has(exAdm(s.admNo)) ? 'checked' : ''} onchange="window.exPickCount('${p}')"><span class="font-bold truncate">${exE(s.name)}</span><span class="text-slate-400 ml-auto">${exE(s.admNo)}</span></label>`).join('') || '<p class="text-xs text-slate-500">No students in this class.</p>'}</div>
+            </div>`;
+            window.exPickCount(p);
+        };
+        window.exPickCount = function(p) {
+            const all = document.querySelectorAll('#' + p + 'ExStudents .ex-pick');
+            const n = [...all].filter(c => c.checked).length;
+            const el = document.getElementById(p + 'PickCount'); if (el) el.textContent = `${n} of ${all.length} ticked`;
+        };
+        window.exPicked = p => [...document.querySelectorAll('#' + p + 'ExStudents .ex-pick')].filter(c => c.checked).map(c => exAdm(c.value));
+        // Remember which students are off-course (only for the current year's class list)
+        window.exRememberOffCourse = function(p, cls, year) {
+            if (year !== db.settings.currentAcademicYear) return;
+            const ticked = new Set(window.exPicked(p));
+            document.querySelectorAll('#' + p + 'ExStudents .ex-pick').forEach(c => {
+                const s = db.students.find(x => exAdm(x.admNo) === exAdm(c.value));
+                if (s && s.class === cls) s.wafyOffCourse = ticked.has(exAdm(s.admNo));
+            });
+        };
+
         window.saveExam = function(e) {
             e.preventDefault();
             const year = document.getElementById('cExYear').value;
             const cls = document.getElementById('cExClass').value;
             if (!cls) return alert('Select a class.');
-            const hasCE = document.getElementById('cExCE').checked;
-            const { subs, err } = window.exReadSubjects('c', hasCE);
+            const { subs, err } = window.exReadSubjects('c');
             if (err) return alert(err);
-            const stds = window.exClassStudentsForYear(cls, year);
-            if (!stds.length) return alert('No students found in this class for ' + year + '.');
             const stream = document.getElementById('cExStream').value;
             const type = document.getElementById('cExType').value;
+            let roster;
+            if (stream === 'wafy') {
+                roster = window.exPicked('c');
+                if (!roster.length) return alert('Tick the students who sit this Wafy exam. (പരീക്ഷ എഴുതുന്ന വിദ്യാർത്ഥികളെ ടിക് ചെയ്യുക)');
+                window.exRememberOffCourse('c', cls, year);
+            } else {
+                roster = window.exClassStudentsForYear(cls, year).map(s => exAdm(s.admNo));
+                if (!roster.length) return alert('No students found in this class for ' + year + '.');
+            }
             const exam = {
                 id: 'ex_' + Date.now(), name: document.getElementById('cExName').value.trim(),
                 academicYear: year, class: cls, stream, examType: type,
-                semNo: type === 'semester' ? (parseInt(document.getElementById('cExSem').value) || null) : null,
-                hasCE, subjects: subs, roster: stds.map(s => exAdm(s.admNo)), marks: {}, isPublished: false,
+                semNo: stream === 'wafy' && type === 'semester' ? (parseInt(document.getElementById('cExSem').value) || null) : null,
+                programme: stream === 'wafy' ? ((window.exWafyStage(cls) || {}).prog || '') : '',
+                hasCE: subs.some(s => s.ce), subjects: subs, roster, marks: {}, isPublished: false,
                 createdAt: new Date().toISOString(), createdBy: (window.currentUser && window.currentUser.name) || ''
             };
             const dup = db.exams.find(x => x.academicYear === year && x.class === cls && x.name.toLowerCase() === exam.name.toLowerCase());
             if (dup && !confirm('An exam with the same name already exists for this class and year. Create another one?')) return;
             db.exams.push(exam);
             window.saveDB();
-            window.showToast(`Exam created for ${cls} (${stds.length} students)`);
+            window.showToast(`Exam created for ${cls} (${roster.length} students)`);
             window.exFilter.year = year;
             window.exOpenMarks(exam.id);
         };
@@ -6106,7 +6255,7 @@
             const m = document.createElement('div');
             m.id = 'exModal';
             m.className = 'fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-3 backdrop-blur-sm';
-            m.innerHTML = `<div class="bg-slate-50 rounded-2xl shadow-2xl w-full ${wide ? 'max-w-5xl' : 'max-w-3xl'} max-h-[92vh] overflow-y-auto">${html}</div>`;
+            m.innerHTML = `<div class="bg-slate-50 rounded-2xl shadow-2xl w-full ${wide ? 'max-w-5xl' : 'max-w-4xl'} max-h-[92vh] overflow-y-auto">${html}</div>`;
             document.body.appendChild(m);
             return m;
         };
@@ -6115,19 +6264,33 @@
         window.editExam = function(id) {
             const ex = db.exams.find(e => e.id === id); if (!ex) return;
             window.exOpenModal(`<div class="bg-amber-500 p-4 flex justify-between items-center text-white rounded-t-2xl"><h3 class="font-bold text-lg"><i class="fas fa-edit mr-2"></i>Edit Exam</h3><button type="button" onclick="window.exCloseModal()" class="text-2xl font-bold">&times;</button></div><div class="p-4">${window.exRenderForm(ex)}</div>`);
-            ex.subjects.forEach(s => window.addSubjRow('e', s));
             window.exFormRefresh('e');
+            ex.subjects.forEach(s => window.addSubjRow('e', { ...s, ce: window.exSubCE(ex, s) }));
         };
         window.saveEditedExam = function(e) {
             e.preventDefault();
             const ex = db.exams.find(x => x.id === document.getElementById('eExId').value); if (!ex) return;
-            const hasCE = document.getElementById('eExCE').checked;
-            const { subs, renames, err } = window.exReadSubjects('e', hasCE);
+            const { subs, renames, err } = window.exReadSubjects('e');
             if (err) return alert(err);
-            // CE switched off while CE marks exist → refuse (marks would be lost)
-            if (ex.hasCE && !hasCE) {
-                const hasCeMarks = Object.values(ex.marks || {}).some(row => Object.values(row || {}).some(v => v && typeof v === 'object' && v.ce !== null && v.ce !== undefined));
-                if (hasCeMarks) return alert('CE marks are already entered for this exam, so CE cannot be switched off. (CE മാർക്കുകൾ ചേർത്തതിനാൽ മാറ്റാൻ കഴിയില്ല)');
+            const stream = document.getElementById('eExStream').value;
+            const oldByName = {};
+            ex.subjects.forEach(s => { oldByName[renames[s.name] || s.name] = s; });
+            // A subject losing CE while CE marks exist → refuse (marks would be lost)
+            for (const s of subs) {
+                const old = oldByName[s.name];
+                if (old && window.exSubCE(ex, old) && !s.ce) {
+                    const oldName = Object.keys(renames).find(k => renames[k] === s.name) || s.name;
+                    const has = Object.values(ex.marks || {}).some(row => { const v = row && row[oldName]; return v && typeof v === 'object' && v.ce !== null && v.ce !== undefined; });
+                    if (has) return alert(`CE marks are already entered for "${s.name}", so CE cannot be switched off for it. (CE മാർക്കുകൾ ചേർത്തതിനാൽ മാറ്റാൻ കഴിയില്ല)`);
+                }
+            }
+            let roster = ex.roster || [];
+            if (stream === 'wafy') {
+                roster = window.exPicked('e');
+                if (!roster.length) return alert('Tick at least one student.');
+                const dropped = (ex.roster || []).filter(a => !roster.includes(exAdm(a)) && ex.marks[exAdm(a)] && Object.keys(ex.marks[exAdm(a)]).length);
+                if (dropped.length && !confirm(`${dropped.length} unticked student(s) already have marks. They will be hidden from this exam (marks are kept, not deleted). Continue?`)) return;
+                window.exRememberOffCourse('e', ex.class, ex.academicYear);
             }
             const removed = ex.subjects.filter(s => !subs.some(n => n.name === s.name) && !renames[s.name]);
             const removedWithMarks = removed.filter(s => Object.values(ex.marks || {}).some(row => row && row[s.name] !== undefined));
@@ -6135,17 +6298,20 @@
             Object.keys(ex.marks || {}).forEach(adm => {
                 const row = ex.marks[adm] || {};
                 Object.keys(renames).forEach(o => { if (row[o] !== undefined) { row[renames[o]] = row[o]; delete row[o]; } });
-                // CE switched on: existing single marks become TE marks
-                if (!ex.hasCE && hasCE) Object.keys(row).forEach(k => { const v = row[k]; if (v !== null && typeof v !== 'object') row[k] = { ce: null, te: v }; });
-                // CE switched off (no CE marks): keep TE values
-                if (ex.hasCE && !hasCE) Object.keys(row).forEach(k => { const v = row[k]; if (v && typeof v === 'object') { if (v.te === null || v.te === undefined) delete row[k]; else row[k] = v.te; } });
+                subs.forEach(s => {
+                    const v = row[s.name]; if (v === undefined || v === null) return;
+                    if (s.ce && typeof v !== 'object') row[s.name] = { ce: null, te: v };                       // CE switched on: old mark is TE
+                    if (!s.ce && typeof v === 'object') { if (v.te === null || v.te === undefined) delete row[s.name]; else row[s.name] = v.te; }
+                });
             });
             ex.name = document.getElementById('eExName').value.trim();
-            ex.stream = document.getElementById('eExStream').value;
+            ex.stream = stream;
             ex.examType = document.getElementById('eExType').value;
-            ex.semNo = ex.examType === 'semester' ? (parseInt(document.getElementById('eExSem').value) || null) : null;
-            ex.hasCE = hasCE;
+            ex.semNo = stream === 'wafy' && ex.examType === 'semester' ? (parseInt(document.getElementById('eExSem').value) || null) : null;
+            ex.programme = stream === 'wafy' ? ((window.exWafyStage(ex.class) || {}).prog || '') : '';
             ex.subjects = subs;
+            ex.hasCE = subs.some(s => s.ce);
+            ex.roster = roster;
             delete ex.needsReview;
             window.saveDB();
             window.exCloseModal();
@@ -6154,6 +6320,7 @@
         };
         window.exSyncRoster = function(id) {
             const ex = db.exams.find(e => e.id === id); if (!ex) return;
+            if (ex.stream === 'wafy') { window.editExam(id); return; }
             const add = window.exClassStudentsForYear(ex.class, ex.academicYear).filter(s => !window.exInRoster(ex, s.admNo));
             if (!add.length) return window.showToast('All students of this class are already linked.', 'info');
             if (!confirm(`Add ${add.length} student(s) to "${ex.name}"?\n\n${add.map(s => s.name + ' (' + s.admNo + ')').join('\n')}`)) return;
@@ -6176,6 +6343,66 @@
             window.renderApp();
         };
 
+        // ---------- CIC result PDF (one student per file) ----------
+        window.exPdfLines = async function(file) {
+            const pdfjs = await window.exLoadPdfJs();
+            const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+            const pages = [];
+            for (let p = 1; p <= pdf.numPages; p++) {
+                const page = await pdf.getPage(p);
+                const tc = await page.getTextContent();
+                const lines = [];
+                tc.items.forEach(it => {
+                    if (!it.str || !it.str.trim()) return;
+                    const y = it.transform[5], x = it.transform[4];
+                    let ln = lines.find(l => Math.abs(l.y - y) < 3);
+                    if (!ln) { ln = { y, items: [] }; lines.push(ln); }
+                    ln.items.push({ x, s: it.str.trim() });
+                });
+                lines.sort((a, b) => b.y - a.y).forEach(l => l.items.sort((a, b) => a.x - b.x));
+                pages.push(lines.map(l => l.items.map(i => i.s)));
+            }
+            return pages;
+        };
+        const EX_CODE_RE = /^[A-Z]{2,6}\d{1,2}[A-Z]{0,2}\d{1,3}$/;
+        // Reads: Admission No., semester, and per paper: code, title, CE mark/max, TE mark/max
+        window.exParseCicPages = function(pages) {
+            const out = [];
+            pages.forEach(lines => {
+                const res = { adm: '', name: '', sem: null, rows: [] };
+                lines.forEach(items => {
+                    const text = items.join(' ');
+                    let m;
+                    if (/Admission\s*No/i.test(text)) { const d = items.filter(s => /^\d{3,}$/.test(s)); if (d.length) res.adm = d[d.length - 1]; }
+                    if ((m = text.match(/Name\s*:\s*(.+?)(\s+Admission|$)/i)) && !res.name) res.name = m[1].trim();
+                    if ((m = text.match(/SEMESTER\s*:\s*([IVX]+|\d+)/i))) { const r = m[1].toUpperCase(); res.sem = /^\d+$/.test(r) ? +r : EX_ROMAN.indexOf(r); }
+                    if (EX_CODE_RE.test(items[0]) && items.length >= 9) {
+                        const n = items.length;
+                        const v = items.slice(n - 8, n - 2);   // CE mark, CE max, TE mark, TE max, total, max (then status, mode)
+                        const num = s => s === '-' ? null : (/^AB$/i.test(s) ? 'AB' : (isNaN(parseFloat(s)) ? null : parseFloat(s)));
+                        const title = String(items[1] || '').replace(/\s*-\s*$/, '').trim();
+                        res.rows.push({ code: items[0], title, ceMark: num(v[0]), ceMax: num(v[1]), teMark: num(v[2]), teMax: num(v[3]), status: items[n - 2] });
+                    }
+                });
+                if (res.rows.length) out.push(res);
+            });
+            return out;
+        };
+        window.exImportSubjectsPdf = async function(p, input) {
+            const file = input.files && input.files[0]; input.value = '';
+            if (!file) return;
+            try {
+                const res = window.exParseCicPages(await window.exPdfLines(file))[0];
+                if (!res) return alert('No subject rows found. Use a CIC semester result PDF (not a scanned photo).');
+                const box = document.getElementById(p + 'SubjRows');
+                box.querySelectorAll('.subj-row').forEach(r => { if (!r.querySelector('.s-name').value.trim()) r.remove(); });
+                res.rows.forEach(r => window.addSubjRow(p, { code: r.code, name: r.title, ce: (r.ceMax || 0) > 0, ceMax: r.ceMax || 0, teMax: r.teMax || 0, passMark: 0, date: '' }, true));
+                const streamEl = document.getElementById(p + 'ExStream');
+                if (streamEl.value !== 'wafy') { streamEl.value = 'wafy'; window.exFormRefresh(p, true); }
+                if (res.sem) { const s = document.getElementById(p + 'ExSem'); if ([...s.options].some(o => +o.value === res.sem)) { s.value = res.sem; window.exAutoName(p); } }
+                window.showToast(`${res.rows.length} subjects added from the PDF. Check them before saving.`, 'info');
+            } catch (ex) { console.error(ex); alert('Could not read the PDF: ' + (ex.message || ex)); }
+        };
         // ---------- Mark entry ----------
         window.exRenderMarksPicker = function(list) {
             const sel = window.exState.markExam;
@@ -6199,15 +6426,21 @@
             const ex = db.exams.find(e => e.id === (sel ? sel.value : window.exState.markExam));
             if (!ex) { area.innerHTML = ''; return; }
             const stds = window.exRosterStudents(ex);
-            const newcomers = ex.academicYear === db.settings.currentAcademicYear ? window.exClassStudentsForYear(ex.class, ex.academicYear).filter(s => !window.exInRoster(ex, s.admNo)) : [];
-            const head1 = ex.subjects.map(s => `<th class="p-2 text-center border-l" ${ex.hasCE ? 'colspan="2"' : ''}>${exE(s.name)}<div class="text-[10px] font-normal text-slate-500">${ex.hasCE ? `CE ${s.ceMax} + TE ${s.teMax}` : `Max ${s.teMax}`}${s.passMark ? ` · Pass ${s.passMark}` : ''}</div></th>`).join('');
-            const head2 = ex.hasCE ? `<tr class="bg-slate-50 text-[10px] uppercase text-slate-500"><th></th>${ex.subjects.map(() => '<th class="p-1 border-l">CE</th><th class="p-1">TE</th>').join('')}<th></th></tr>` : '';
+            const newcomers = ex.stream !== 'wafy' && ex.academicYear === db.settings.currentAcademicYear ? window.exClassStudentsForYear(ex.class, ex.academicYear).filter(s => !window.exInRoster(ex, s.admNo)) : [];
+            const cols = window.exColumns(ex);
+            const head1 = ex.subjects.map((s, si) => {
+                const span = cols.filter(c => c.si === si).length;
+                const ce = window.exSubCE(ex, s);
+                return `<th class="p-2 text-center border-l" ${span > 1 ? `colspan="${span}"` : ''}>${s.code ? `<div class="text-[9px] text-slate-400">${exE(s.code)}</div>` : ''}${exE(s.name)}<div class="text-[10px] font-normal text-slate-500">${ce ? `CE ${s.ceMax}` : ''}${ce && window.exSubTE(s) ? ' + ' : ''}${window.exSubTE(s) ? `TE ${s.teMax}` : ''} · Pass ${window.exSubPass(ex, s)}</div></th>`;
+            }).join('');
+            const anySplit = ex.subjects.some(s => window.exSubCE(ex, s));
+            const head2 = anySplit ? `<tr class="bg-slate-50 text-[10px] uppercase text-slate-500"><th></th>${cols.map(c => `<th class="p-1 ${cols.findIndex(x => x.si === c.si) === cols.indexOf(c) ? 'border-l' : ''}">${c.part === 'ce' ? 'CE' : (c.part === 'te' ? 'TE' : 'Mark')}</th>`).join('')}<th></th></tr>` : '';
             const rows = stds.map((s, i) => {
-                const cells = ex.subjects.map((sub, si) => {
-                    const c = window.exGetCell(ex, s.admNo, sub.name);
-                    return ex.hasCE
-                        ? `<td class="p-1 text-center border-l">${window.exMarkInput(s.admNo, si, 'ce', c.ce, sub.ceMax)}</td><td class="p-1 text-center">${window.exMarkInput(s.admNo, si, 'te', c.te, sub.teMax)}</td>`
-                        : `<td class="p-1 text-center border-l">${window.exMarkInput(s.admNo, si, 'v', c.te, sub.teMax)}</td>`;
+                const cells = cols.map(c => {
+                    const sub = ex.subjects[c.si];
+                    const cell = window.exGetCell(ex, s.admNo, sub.name);
+                    const first = cols.findIndex(x => x.si === c.si) === cols.indexOf(c);
+                    return `<td class="p-1 text-center ${first ? 'border-l' : ''}">${window.exMarkInput(s.admNo, c.si, c.part, c.part === 'ce' ? cell.ce : cell.te, c.max)}</td>`;
                 }).join('');
                 const sm = window.exStudentSummary(ex, s.admNo);
                 return `<tr class="border-b hover:bg-indigo-50/40"><td class="p-2 sticky left-0 bg-white z-10 min-w-[180px]"><span class="text-slate-400 text-xs mr-1">${i + 1}.</span><b>${exE(s.name)}</b><div class="text-[10px] text-slate-500">${exE(s.admNo)}${s.status === 'discontinued' ? ' · <span class="text-rose-600">Discontinued</span>' : ''}</div></td>${cells}<td class="p-2 text-center font-black text-indigo-700 border-l">${sm.any ? sm.total : '-'}</td></tr>`;
@@ -6216,14 +6449,15 @@
                 ${newcomers.length ? `<div class="bg-sky-50 border border-sky-200 text-sky-900 rounded-xl p-3 text-xs font-bold flex flex-wrap items-center justify-between gap-2"><span>${newcomers.length} student(s) now in ${exE(ex.class)} are not linked to this exam: ${newcomers.map(s => exE(s.name)).join(', ')}</span><button onclick="window.exSyncRoster('${ex.id}')" class="bg-white border px-3 py-1.5 rounded-lg">Add them</button></div>` : ''}
                 <div class="bg-white rounded-xl border overflow-hidden">
                     <div class="p-3 bg-indigo-50 border-b flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                        <div><h4 class="font-black">${exE(ex.name)}</h4><p class="text-xs text-slate-600 font-bold">${exE(ex.class)} · ${exE(ex.academicYear)} · ${(EXAM_STREAMS[ex.stream] || {}).label} · ${ex.hasCE ? 'CE + TE' : 'TE only'} · ${stds.length} students</p></div>
+                        <div><h4 class="font-black">${exE(ex.name)}</h4><p class="text-xs text-slate-600 font-bold">${exE(ex.class)} · ${exE(ex.academicYear)} · ${(EXAM_STREAMS[ex.stream] || {}).label} · ${exE(window.exCeLabel(ex))} · ${stds.length} students${ex.stream === 'wafy' ? ' (off-course)' : ''}</p></div>
                         <div class="flex flex-wrap gap-2">
+                            ${ex.stream === 'wafy' ? `<button onclick="window.editExam('${ex.id}')" class="bg-white border text-emerald-700 px-3 py-2 rounded-lg text-xs font-bold"><i class="fas fa-user-check mr-1"></i>Students</button>` : ''}
                             <button onclick="window.exDownloadTemplate('${ex.id}')" class="bg-white border text-emerald-700 px-3 py-2 rounded-lg text-xs font-bold"><i class="fas fa-file-excel mr-1"></i>Excel Template</button>
-                            <label class="bg-white border text-indigo-700 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer"><i class="fas fa-upload mr-1"></i>Upload Excel / PDF<input type="file" accept=".xlsx,.xls,.csv,.pdf" class="hidden" onchange="window.exUploadMarks('${ex.id}', this)"></label>
+                            <label class="bg-white border text-indigo-700 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer" title="Excel / CSV, a class mark list PDF, or several CIC result PDFs at once"><i class="fas fa-upload mr-1"></i>Upload Excel / PDF<input type="file" multiple accept=".xlsx,.xls,.csv,.pdf" class="hidden" onchange="window.exUploadMarks('${ex.id}', this)"></label>
                             <button onclick="window.saveMarks()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2 rounded-lg text-xs font-bold shadow"><i class="fas fa-save mr-1"></i>Save Marks</button>
                         </div>
                     </div>
-                    <p class="px-3 py-2 text-[11px] text-slate-500 border-b">Type a mark or <b>AB</b> for absent. Leave empty if not yet entered. Use Enter / ↓ to move down. Uploaded marks appear here first — check them, then press <b>Save Marks</b>.</p>
+                    <p class="px-3 py-2 text-[11px] text-slate-500 border-b">Type a mark or <b>AB</b> for absent. Leave empty if not yet entered. Use Enter / ↓ to move down. Pass mark = 40% of the subject total${ex.stream === 'arts' ? ' (unless set)' : ''}. Uploaded marks appear here first — check them, then press <b>Save Marks</b>. CIC result PDFs: select all the students' PDFs together.</p>
                     <div class="overflow-auto max-h-[65vh]"><table class="w-full text-left text-sm"><thead class="bg-slate-100 text-xs sticky top-0 z-20"><tr><th class="p-2 sticky left-0 bg-slate-100 z-30">Student</th>${head1}<th class="p-2 text-center border-l">Total</th></tr>${head2}</thead><tbody>${rows || `<tr><td class="p-6 text-center text-slate-400" colspan="99">No students linked to this exam.</td></tr>`}</tbody></table></div>
                 </div>`;
         };
@@ -6260,8 +6494,8 @@
                 const r = window.exParseMark(inp.value, parseFloat(inp.dataset.max));
                 if (!r.ok) { bad++; inp.style.border = '2px solid #e11d48'; return; }
                 next[adm] = next[adm] || {};
-                if (part === 'v') { if (r.value !== null) next[adm][sub.name] = r.value; }
-                else { next[adm][sub.name] = next[adm][sub.name] || { ce: null, te: null }; next[adm][sub.name][part] = r.value; }
+                if (!window.exSubCE(ex, sub)) { if (r.value !== null) next[adm][sub.name] = r.value; }
+                else { next[adm][sub.name] = next[adm][sub.name] || { ce: null, te: null }; next[adm][sub.name][part === 'ce' ? 'ce' : 'te'] = r.value; }
             });
             if (bad) return alert(bad + ' mark(s) are invalid (more than max mark). Fix the red boxes and save again.');
             Object.keys(next).forEach(adm => {
@@ -6283,8 +6517,9 @@
         window.exColumns = function(ex) {
             const cols = [];
             ex.subjects.forEach((s, si) => {
-                if (ex.hasCE) { cols.push({ si, part: 'ce', label: s.name + ' CE', max: s.ceMax }); cols.push({ si, part: 'te', label: s.name + ' TE', max: s.teMax }); }
-                else cols.push({ si, part: 'v', label: s.name, max: s.teMax });
+                const ce = window.exSubCE(ex, s), te = window.exSubTE(s);
+                if (ce) cols.push({ si, part: 'ce', label: s.name + ' CE', max: s.ceMax });
+                if (te) cols.push({ si, part: ce ? 'te' : 'v', label: ce ? s.name + ' TE' : s.name, max: s.teMax });
             });
             return cols;
         };
@@ -6329,29 +6564,45 @@
             return full.length === 1 ? full[0] : null;
         };
         window.exUploadMarks = async function(id, input) {
-            const file = input.files && input.files[0]; input.value = '';
-            const ex = db.exams.find(e => e.id === id); if (!ex || !file) return;
+            const files = [...(input.files || [])]; input.value = '';
+            const ex = db.exams.find(e => e.id === id); if (!ex || !files.length) return;
             const stds = window.exRosterStudents(ex);
             const cols = window.exColumns(ex);
             const found = {};      // adm → { colIndex: raw }
             const unmatched = [];
+            const notes = [];
             try {
-                if (/\.pdf$/i.test(file.name)) {
-                    const pdfjs = await window.exLoadPdfJs();
-                    const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
-                    for (let p = 1; p <= pdf.numPages; p++) {
-                        const page = await pdf.getPage(p);
-                        const tc = await page.getTextContent();
-                        const lines = [];
-                        tc.items.forEach(it => {
-                            if (!it.str || !it.str.trim()) return;
-                            const y = it.transform[5], x = it.transform[4];
-                            let ln = lines.find(l => Math.abs(l.y - y) < 3);
-                            if (!ln) { ln = { y, items: [] }; lines.push(ln); }
-                            ln.items.push({ x, s: it.str });
-                        });
-                        lines.sort((a, b) => b.y - a.y).forEach(ln => {
-                            const text = ln.items.sort((a, b) => a.x - b.x).map(i => i.s).join(' ');
+                for (const file of files) {
+                    if (/\.pdf$/i.test(file.name)) {
+                        const pages = await window.exPdfLines(file);
+                        const cic = window.exParseCicPages(pages);
+                        if (cic.length && cic.some(r => r.adm)) {
+                            // CIC semester result: one student per page, papers matched by code or title
+                            cic.forEach(res => {
+                                const s = stds.find(x => exAdm(x.admNo) === exAdm(res.adm));
+                                if (!s) { unmatched.push(`${file.name}: ${res.name || ''} (Adm ${res.adm || '?'}) is not ticked for this exam`); return; }
+                                const row = found[exAdm(s.admNo)] || {};
+                                const used = new Set();
+                                ex.subjects.forEach((sub, si) => {
+                                    const r = res.rows.find(r => sub.code && r.code.toUpperCase() === String(sub.code).toUpperCase())
+                                        || res.rows.find(r => exNorm(r.title) === exNorm(sub.name))
+                                        || res.rows.find(r => exNorm(r.title) && exNorm(sub.name) && (exNorm(r.title).includes(exNorm(sub.name)) || exNorm(sub.name).includes(exNorm(r.title))));
+                                    if (!r) return;
+                                    used.add(r);
+                                    cols.forEach((c, i) => {
+                                        if (c.si !== si) return;
+                                        const v = c.part === 'ce' ? r.ceMark : r.teMark;
+                                        if (v !== null && v !== undefined) row[i] = String(v);
+                                    });
+                                });
+                                res.rows.filter(r => !used.has(r)).forEach(r => notes.push(`${s.name}: paper ${r.code} ${r.title} is not in this exam`));
+                                found[exAdm(s.admNo)] = row;
+                            });
+                            continue;
+                        }
+                        // A class mark list PDF: numbers after the admission number, in column order
+                        pages.forEach(lines => lines.forEach(items => {
+                            const text = items.join(' ');
                             const tokens = text.split(/\s+/).filter(Boolean);
                             const s = window.exMatchStudent(stds, tokens, text);
                             if (!s) { if (tokens.filter(x => /^\d+(\.\d+)?$/.test(x)).length >= cols.length) unmatched.push(text); return; }
@@ -6361,35 +6612,35 @@
                             const row = {};
                             cols.forEach((c, i) => { if (vals[i] !== undefined && vals[i] !== '-') row[i] = vals[i]; });
                             found[exAdm(s.admNo)] = row;
+                        }));
+                    } else {
+                        if (typeof XLSX === 'undefined') return alert('Excel library is loading, please try again.');
+                        const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+                        const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+                        const hi = aoa.findIndex(r => r.some(c => /adm|admission|name/i.test(String(c))));
+                        if (hi < 0) { alert(file.name + ': could not find the header row (Adm No / Name). Please use the Excel Template.'); continue; }
+                        const hdr = aoa[hi].map(exNorm);
+                        const admCol = hdr.findIndex(h => /^adm|admission|admno|regno/.test(h));
+                        const nameCol = hdr.findIndex(h => /name/.test(h));
+                        const colMap = cols.map(c => hdr.findIndex(h => h === exNorm(c.label)));
+                        if (colMap.every(i => i < 0)) { alert(file.name + ': no subject columns matched. Use the Excel Template.'); continue; }
+                        aoa.slice(hi + 1).forEach(r => {
+                            if (!r.some(c => String(c).trim())) return;
+                            const adm = admCol >= 0 ? exAdm(r[admCol]) : '';
+                            let s = adm ? stds.find(x => exAdm(x.admNo).toUpperCase() === adm.toUpperCase()) : null;
+                            if (!s && nameCol >= 0) { const n = exNorm(r[nameCol]); s = stds.find(x => exNorm(x.name) === n); }
+                            if (!s) { unmatched.push(r.filter(c => String(c).trim()).join(' | ')); return; }
+                            const row = {};
+                            colMap.forEach((ci, i) => { if (ci >= 0 && String(r[ci]).trim() !== '') row[i] = String(r[ci]).trim(); });
+                            found[exAdm(s.admNo)] = row;
                         });
                     }
-                } else {
-                    if (typeof XLSX === 'undefined') return alert('Excel library is loading, please try again.');
-                    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-                    const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
-                    const hi = aoa.findIndex(r => r.some(c => /adm|admission|name/i.test(String(c))));
-                    if (hi < 0) return alert('Could not find the header row (Adm No / Name). Please use the Excel Template.');
-                    const hdr = aoa[hi].map(exNorm);
-                    const admCol = hdr.findIndex(h => /^adm|admission|admno|regno/.test(h));
-                    const nameCol = hdr.findIndex(h => /name/.test(h));
-                    const colMap = cols.map(c => hdr.findIndex(h => h === exNorm(c.label)));
-                    if (colMap.every(i => i < 0)) return alert('No subject columns matched. Column headings must be the subject names' + (ex.hasCE ? ' with CE / TE (e.g. "' + cols[0].label + '")' : '') + '. Use the Excel Template.');
-                    aoa.slice(hi + 1).forEach(r => {
-                        if (!r.some(c => String(c).trim())) return;
-                        const adm = admCol >= 0 ? exAdm(r[admCol]) : '';
-                        let s = adm ? stds.find(x => exAdm(x.admNo).toUpperCase() === adm.toUpperCase()) : null;
-                        if (!s && nameCol >= 0) { const n = exNorm(r[nameCol]); s = stds.find(x => exNorm(x.name) === n); }
-                        if (!s) { unmatched.push(r.filter(c => String(c).trim()).join(' | ')); return; }
-                        const row = {};
-                        colMap.forEach((ci, i) => { if (ci >= 0 && String(r[ci]).trim() !== '') row[i] = String(r[ci]).trim(); });
-                        found[exAdm(s.admNo)] = row;
-                    });
                 }
             } catch (e) {
                 console.error(e);
                 return alert('Could not read the file: ' + (e.message || e));
             }
-            window.exShowUploadPreview(ex, cols, stds, found, unmatched, file.name);
+            window.exShowUploadPreview(ex, cols, stds, found, unmatched.concat(notes), files.length > 1 ? files.length + ' files' : files[0].name);
         };
         window.exShowUploadPreview = function(ex, cols, stds, found, unmatched, fname) {
             window.exPendingUpload = { exId: ex.id, found };
@@ -6465,10 +6716,10 @@
             window.exOpenModal(`<div class="bg-[#022c22] text-white p-4 rounded-t-2xl flex justify-between items-center"><h3 class="font-bold"><i class="fas fa-file-alt mr-2"></i>Exam Records — ${exE(std.name)}</h3><button onclick="window.exCloseModal()" class="text-2xl font-bold">&times;</button></div><div class="p-4">${window.renderStudentExamHistory(std, false)}</div>`, true);
         };
         window.exResultTable = function(ex, adm) {
-            return `<table class="w-full text-left text-sm"><thead class="bg-slate-100 text-[11px] uppercase text-slate-500"><tr><th class="p-3">Subject</th>${ex.hasCE ? '<th class="p-3 text-center">CE</th><th class="p-3 text-center">TE</th>' : ''}<th class="p-3 text-center">Max</th><th class="p-3 text-center">Obtained</th></tr></thead><tbody>${ex.subjects.map(sub => {
+            const f = v => v === null || v === undefined ? '-' : v;
+            return `<table class="w-full text-left text-sm"><thead class="bg-slate-100 text-[11px] uppercase text-slate-500"><tr><th class="p-3">Subject</th><th class="p-3 text-center">CE</th><th class="p-3 text-center">TE</th><th class="p-3 text-center">Total / Max</th><th class="p-3 text-center">Status</th></tr></thead><tbody>${ex.subjects.map(sub => {
                 const r = window.exCellResult(ex, adm, sub);
-                const f = v => v === null || v === undefined ? '-' : v;
-                return `<tr class="border-b"><td class="p-3 font-bold">${exE(sub.name)}${sub.date ? `<div class="text-[10px] text-slate-400 font-normal">${exE(sub.date)}</div>` : ''}</td>${ex.hasCE ? `<td class="p-3 text-center">${f(r.ce)}<span class="text-[10px] text-slate-400">/${sub.ceMax}</span></td><td class="p-3 text-center ${r.te === 'AB' ? 'text-rose-600 font-bold' : ''}">${f(r.te)}<span class="text-[10px] text-slate-400">/${sub.teMax}</span></td>` : ''}<td class="p-3 text-center text-slate-500">${r.max}${sub.passMark ? `<div class="text-[10px]">Pass ${sub.passMark}</div>` : ''}</td><td class="p-3 text-center font-black text-lg ${r.fail ? 'text-rose-600' : (r.entered ? 'text-[#064e3b]' : 'text-slate-300')}">${r.display}</td></tr>`;
+                return `<tr class="border-b"><td class="p-3 font-bold">${sub.code ? `<span class="text-[10px] text-slate-400 font-normal mr-1">${exE(sub.code)}</span>` : ''}${exE(sub.name)}${sub.date ? `<div class="text-[10px] text-slate-400 font-normal">${exE(sub.date)}</div>` : ''}</td><td class="p-3 text-center">${r.hasCE ? `${f(r.ce)}<span class="text-[10px] text-slate-400">/${sub.ceMax}</span>` : '<span class="text-slate-300">–</span>'}</td><td class="p-3 text-center ${r.te === 'AB' ? 'text-rose-600 font-bold' : ''}">${r.hasTE ? `${f(r.te)}<span class="text-[10px] text-slate-400">/${sub.teMax}</span>` : '<span class="text-slate-300">–</span>'}</td><td class="p-3 text-center font-black ${r.fail ? 'text-rose-600' : (r.entered ? 'text-[#064e3b]' : 'text-slate-300')}">${r.display}<span class="text-[10px] text-slate-400 font-normal"> / ${r.max}</span></td><td class="p-3 text-center font-black ${r.status === 'F' ? 'text-rose-600' : 'text-emerald-700'}">${r.status}</td></tr>`;
             }).join('')}</tbody></table>`;
         };
         window.renderStudentExamHistory = function(std, parentMode) {
@@ -6499,7 +6750,7 @@
                             <div class="overflow-x-auto">${window.exResultTable(ex, std.admNo)}</div>
                             <div class="bg-[#022c22] text-white p-4 grid grid-cols-4 gap-2 divide-x divide-emerald-800 text-center font-bold">
                                 <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Total</span><span class="text-lg md:text-xl">${sm.any ? sm.total : '-'} / ${sm.max}</span></div>
-                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Percentage</span><span class="text-lg md:text-xl">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</span></div>
+                                <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Percentage</span><span class="text-lg md:text-xl">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</span>${sm.grade ? `<span class="block text-[10px] text-emerald-300">${sm.grade.en}</span>` : ''}</div>
                                 <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Result</span><span class="text-sm md:text-base ${sm.result === 'FAILED' ? 'text-rose-300' : ''}">${sm.result}</span></div>
                                 <div><span class="block text-[10px] text-emerald-400 uppercase mb-1">Class Rank</span><span class="text-lg md:text-xl text-amber-400">${rank}</span></div>
                             </div>
@@ -6510,26 +6761,31 @@
         };
         window.renderParentExams = function(std) { return window.renderStudentExamHistory(std, true); };
 
-        // ---------- Printing ----------
+        // ---------- Printing (layout follows the CIC semester result sheet) ----------
         const exPrintHeader = (title) => `<div class="header"><h2 class="title">KKHM ISLAMIC & ARTS COLLEGE</h2><p class="subtitle">${title}</p></div>`;
+        const exGradeTable = () => `<table style="width:auto;margin-top:14px;font-size:11px;"><tr><th>Percentage</th><th>Interpretation</th></tr>${EX_GRADES.map((g, i) => `<tr><td>${g.min} - ${i === 0 ? 100 : EX_GRADES[i - 1].min - 1}</td><td>${g.en} <span dir="rtl">${g.ar}</span></td></tr>`).join('')}</table>`;
         window.exPrintExamBlock = function(ex, std) {
             const sm = window.exStudentSummary(ex, std.admNo);
             const rank = window.getStudentRank(ex.id, std.admNo);
             const f = v => v === null || v === undefined ? '-' : v;
             const rows = ex.subjects.map(sub => {
                 const r = window.exCellResult(ex, std.admNo, sub);
-                return `<tr><td>${exE(sub.name)}</td>${ex.hasCE ? `<td class="center">${f(r.ce)} / ${sub.ceMax}</td><td class="center">${f(r.te)} / ${sub.teMax}</td>` : ''}<td class="center">${r.max}</td><td class="center">${sub.passMark || '-'}</td><td class="center" style="font-weight:bold;${r.fail ? 'color:red;' : ''}">${r.display}</td></tr>`;
+                return `<tr><td>${exE(sub.code || '')}</td><td>${exE(sub.name)}</td><td class="center">${r.hasCE ? f(r.ce) : '-'}</td><td class="center">${r.hasCE ? sub.ceMax : '-'}</td><td class="center">${r.hasTE ? f(r.te) : '-'}</td><td class="center">${r.hasTE ? sub.teMax : '-'}</td><td class="center" style="font-weight:bold;${r.fail ? 'color:red;' : ''}">${r.display}</td><td class="center">${r.max}</td><td class="center" style="font-weight:bold;${r.status === 'F' ? 'color:red;' : ''}">${r.status}</td></tr>`;
             }).join('');
             return `<p style="font-weight:bold;margin:14px 0 6px;">${exE(ex.name)} <span style="font-weight:normal;">(${(EXAM_STREAMS[ex.stream] || {}).label || ''} · ${exE(window.exTypeLabel(ex))})</span></p>
-                <table><tr><th>Subject</th>${ex.hasCE ? '<th class="center">CE</th><th class="center">TE</th>' : ''}<th class="center">Max</th><th class="center">Pass</th><th class="center">Obtained</th></tr>${rows}
-                <tr><td colspan="${ex.hasCE ? 5 : 3}" style="text-align:right;font-weight:bold;">TOTAL</td><td class="center" style="font-weight:bold;">${sm.any ? sm.total : '-'} / ${sm.max}</td></tr></table>
-                <p style="margin:4px 0 0;font-size:12px;"><b>Percentage:</b> ${sm.perc !== null ? sm.perc.toFixed(2) + '%' : '-'} &nbsp; | &nbsp; <b>Result:</b> ${sm.result} &nbsp; | &nbsp; <b>Class Rank:</b> ${rank}</p>`;
+                <table style="font-size:12px;"><tr><th rowspan="2">Code</th><th rowspan="2">Title of the Paper</th><th colspan="2" class="center">CE</th><th colspan="2" class="center">TE</th><th rowspan="2" class="center">Total</th><th rowspan="2" class="center">Max</th><th rowspan="2" class="center">Status</th></tr>
+                <tr><th class="center">Mark</th><th class="center">Max</th><th class="center">Mark</th><th class="center">Max</th></tr>${rows}
+                <tr style="font-weight:bold;"><td colspan="2" style="text-align:right;">Total</td><td class="center">${sm.ceMax ? sm.ceTotal : '-'}</td><td class="center">${sm.ceMax || '-'}</td><td class="center">${sm.teMax ? sm.teTotal : '-'}</td><td class="center">${sm.teMax || '-'}</td><td class="center">${sm.any ? sm.total : '-'}</td><td class="center">${sm.max}</td><td class="center">${sm.result === 'PASSED' ? 'Passed' : (sm.result === 'FAILED' ? 'Failed' : sm.result)}</td></tr></table>
+                <p style="margin:6px 0 0;font-size:12px;"><b>Percentage:</b> ${sm.perc !== null ? sm.perc.toFixed(2) + '%' : '-'} &nbsp; | &nbsp; <b>Grade:</b> ${sm.grade ? sm.grade.en + ' (' + sm.grade.ar + ')' : '-'} &nbsp; | &nbsp; <b>Class Rank:</b> ${rank}</p>
+                <p style="margin:2px 0 0;font-size:10px;color:#555;">P: Passed, F: Failed · Pass mark: 40% of each paper's total${ex.stream === 'arts' ? ' (unless another pass mark is set)' : ''}</p>`;
         };
-        window.exStudentInfoTable = (std, cls, yr, extra) => `<table style="margin-bottom:10px;"><tr><td><b>Student Name:</b> ${exE(std.name)}</td><td><b>Admission No:</b> ${exE(std.admNo)}</td></tr><tr><td><b>Class:</b> ${exE(cls)}</td><td><b>Academic Year:</b> ${exE(yr)}${extra ? ' &nbsp; | &nbsp; ' + extra : ''}</td></tr></table>`;
+        window.exStudentInfoTable = (std, cls, yr, extra) => `<table style="margin-bottom:10px;"><tr><td><b>Name:</b> ${exE(std.name)}</td><td><b>Admission No:</b> ${exE(std.admNo)}</td></tr><tr><td><b>Class:</b> ${exE(cls)}</td><td><b>Academic Year:</b> ${exE(yr)}${extra ? ' &nbsp; | &nbsp; ' + extra : ''}</td></tr></table>`;
         window.printStudentMarklist = function(admNo, exId) {
             const std = db.students.find(s => exAdm(s.admNo) === exAdm(admNo));
             const ex = db.exams.find(e => e.id === exId); if (!std || !ex) return;
-            const html = exPrintHeader('STUDENT MARKLIST') + window.exStudentInfoTable(std, ex.class, ex.academicYear) + window.exPrintExamBlock(ex, std) + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
+            const prog = window.exProgLabel(ex);
+            const extra = [prog ? '<b>Programme:</b> ' + exE(prog) : '', ex.semNo ? '<b>Semester:</b> ' + (EX_ROMAN[ex.semNo] || ex.semNo) : ''].filter(Boolean).join(' &nbsp; | &nbsp; ');
+            const html = exPrintHeader(ex.stream === 'wafy' ? 'SEMESTER EXAMINATION RESULT' : 'STUDENT MARKLIST') + window.exStudentInfoTable(std, ex.class, ex.academicYear, extra) + window.exPrintExamBlock(ex, std) + exGradeTable() + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
             window.openPrintWindow(html, `Marklist_${std.name}_${ex.name}`);
         };
         window.printStudentYearReport = function(admNo, year) {
@@ -6541,28 +6797,31 @@
                 const l = list.filter(e => e.stream === stream);
                 return l.length ? `<h3 style="margin:18px 0 4px;border-bottom:2px solid #064e3b;color:#064e3b;">${EXAM_STREAMS[stream].label.toUpperCase()} SUBJECTS</h3>` + l.map(e => window.exPrintExamBlock(e, std)).join('') : '';
             };
-            const html = exPrintHeader('ANNUAL PROGRESS REPORT') + window.exStudentInfoTable(std, list[0].class, year) + sect('wafy') + sect('arts') + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
+            const html = exPrintHeader('ANNUAL PROGRESS REPORT') + window.exStudentInfoTable(std, list[0].class, year) + sect('wafy') + sect('arts') + exGradeTable() + `<div style="display:flex;justify-content:space-between;margin-top:50px;font-size:12px;"><span>Class Teacher</span><span>Principal</span></div>`;
             window.openPrintWindow(html, `Report_${std.name}_${year}`);
         };
         window.printClassMarklist = function(exId) {
             const ex = db.exams.find(e => e.id === exId); if (!ex) return;
             const stds = window.exRosterStudents(ex);
-            const head = ex.subjects.map(s => ex.hasCE ? `<th class="center" colspan="3">${exE(s.name)}<br><small>CE ${s.ceMax} + TE ${s.teMax}</small></th>` : `<th class="center">${exE(s.name)}<br><small>Max ${s.teMax}${s.passMark ? ', Pass ' + s.passMark : ''}</small></th>`).join('');
-            const head2 = ex.hasCE ? `<tr><th></th><th></th>${ex.subjects.map(() => '<th class="center">CE</th><th class="center">TE</th><th class="center">Tot</th>').join('')}<th></th><th></th><th></th><th></th></tr>` : '';
+            const head = ex.subjects.map(s => window.exSubCE(ex, s)
+                ? `<th class="center" colspan="${window.exSubTE(s) ? 3 : 1}">${exE(s.code ? s.code + ' ' : '')}${exE(s.name)}<br><small>CE ${s.ceMax}${window.exSubTE(s) ? ' + TE ' + s.teMax : ''}</small></th>`
+                : `<th class="center">${exE(s.code ? s.code + ' ' : '')}${exE(s.name)}<br><small>Max ${s.teMax}</small></th>`).join('');
+            const anySplit = ex.subjects.some(s => window.exSubCE(ex, s) && window.exSubTE(s));
+            const head2 = anySplit ? `<tr><th></th><th></th>${ex.subjects.map(s => window.exSubCE(ex, s) && window.exSubTE(s) ? '<th class="center">CE</th><th class="center">TE</th><th class="center">Tot</th>' : (window.exSubCE(ex, s) ? '<th class="center">CE</th>' : '<th></th>')).join('')}<th></th><th></th><th></th><th></th><th></th></tr>` : '';
             const f = v => v === null || v === undefined ? '-' : v;
             const body = stds.map(s => {
                 const sm = window.exStudentSummary(ex, s.admNo);
                 const cells = ex.subjects.map(sub => {
                     const r = window.exCellResult(ex, s.admNo, sub);
                     const st = r.fail ? 'color:red;font-weight:bold;' : '';
-                    return ex.hasCE ? `<td class="center">${f(r.ce)}</td><td class="center">${f(r.te)}</td><td class="center" style="font-weight:bold;${st}">${r.display}</td>` : `<td class="center" style="${st}">${r.display}</td>`;
+                    return r.hasCE && r.hasTE ? `<td class="center">${f(r.ce)}</td><td class="center">${f(r.te)}</td><td class="center" style="font-weight:bold;${st}">${r.display}</td>` : `<td class="center" style="${st}">${r.display}</td>`;
                 }).join('');
-                return `<tr><td class="center">${exE(s.admNo)}</td><td style="font-weight:bold;">${exE(s.name)}</td>${cells}<td class="center"><b>${sm.any ? sm.total : '-'}</b></td><td class="center">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</td><td class="center">${sm.result}</td><td class="center"><b>${window.getStudentRank(ex.id, s.admNo)}</b></td></tr>`;
+                return `<tr><td class="center">${exE(s.admNo)}</td><td style="font-weight:bold;">${exE(s.name)}</td>${cells}<td class="center"><b>${sm.any ? sm.total : '-'}</b></td><td class="center">${sm.perc !== null ? sm.perc.toFixed(1) + '%' : '-'}</td><td class="center">${sm.grade ? sm.grade.en : '-'}</td><td class="center">${sm.result}</td><td class="center"><b>${window.getStudentRank(ex.id, s.admNo)}</b></td></tr>`;
             }).join('');
-            const html = exPrintHeader('CLASS MARKLIST') + `<p style="font-weight:bold;margin-bottom:12px;">Class: ${exE(ex.class)} | Academic Year: ${exE(ex.academicYear)} | Exam: ${exE(ex.name)} (${(EXAM_STREAMS[ex.stream] || {}).label} · ${ex.hasCE ? 'CE + TE' : 'TE'})</p><table style="font-size:11px;"><tr><th>Adm No</th><th>Student Name</th>${head}<th class="center">Total</th><th class="center">%</th><th class="center">Result</th><th class="center">Rank</th></tr>${head2}${body}</table>`;
+            const prog = window.exProgLabel(ex);
+            const html = exPrintHeader('CLASS MARKLIST') + `<p style="font-weight:bold;margin-bottom:12px;">Class: ${exE(ex.class)}${prog ? ' (' + exE(prog) + ')' : ''} | Academic Year: ${exE(ex.academicYear)} | Exam: ${exE(ex.name)} (${(EXAM_STREAMS[ex.stream] || {}).label} · ${exE(window.exCeLabel(ex))})</p><table style="font-size:11px;"><tr><th>Adm No</th><th>Student Name</th>${head}<th class="center">Total</th><th class="center">%</th><th class="center">Grade</th><th class="center">Result</th><th class="center">Rank</th></tr>${head2}${body}</table>` + exGradeTable();
             window.openPrintWindow(html, `Marklist_${ex.class}_${ex.name}`);
         };
-
         // 7. TEACHERS
         window.renderAdminTeachers = function() {
             return `<div class="max-w-6xl mx-auto space-y-6 flex flex-col h-full"><div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
