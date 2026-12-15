@@ -2,7 +2,9 @@
 
 A complete, modern Web ERP and Parent Portal for KKHM Islamic & Arts College, Markaz Campus, Athavanad.
 
-### 🌐 Live App: [https://celadon-profiterole-9f7633.netlify.app](https://celadon-profiterole-9f7633.netlify.app)
+### 🌐 Live App: [https://kkhmstorage.github.io/KKHM-ERP/](https://kkhmstorage.github.io/KKHM-ERP/)
+
+Privacy policy: [https://kkhmstorage.github.io/KKHM-ERP/privacy.html](https://kkhmstorage.github.io/KKHM-ERP/privacy.html)
 
 ---
 
