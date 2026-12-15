@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "KKHM ERP System",
+  "name": "KKHM ERP",
   "short_name": "KKHM ERP",
-  "description": "Smart College Management System for KKHM Islamic & Arts College. Complete ERP solution for students, parents, and teachers.",
+  "description": "Official ERP of KKHM Islamic & Arts College: student records, exams and marks, fees, attendance and the parent portal.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -58,5 +58,7 @@
       "form_factor": "narrow",
       "label": "KKHM ERP Mobile View"
     }
-  ]
+  ],
+  "lang": "en",
+  "dir": "ltr"
 }

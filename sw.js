@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kkhm-erp-cache-v37';
+const CACHE_NAME = 'kkhm-erp-cache-v38';
 const urlsToCache = [
   './',
   './index.html',
