@@ -68,6 +68,32 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Mobile Phone Register (kept out of erp_system/database and parent_views).
+    // Staff read; the admin, every teacher login and the staff logins ticked in phone_register/config change phones.
+    // A student / parent login reads only phone_status/<its own admission no>.
+    function phoneCfg() { return get(/databases/$(database)/documents/phone_register/config); }
+    function isPhoneStaff() {
+      return isAdmin()
+        || (hasRole() && roleDoc().data.role == 'teacher')
+        || (isStaff()
+            && exists(/databases/$(database)/documents/phone_register/config)
+            && roleDoc().data.key in phoneCfg().data.managers);
+    }
+    match /phone_register/{id} {
+      allow read: if isStaff();
+      allow write: if (id == 'config' && isAdmin()) || (id == 'board' && isPhoneStaff());
+    }
+    match /phone_status/{admNo} {
+      allow get: if isStaff() || (isParent() && admNo == string(roleDoc().data.admNo));
+      allow list: if isStaff();
+      allow write: if isPhoneStaff();
+    }
+    match /phone_log/{id} {
+      allow read: if isStaff();
+      allow create: if isPhoneStaff() && request.resource.data.byUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
     // Other apps in this Firebase project (salary / payroll, timetable, artifacts) are not part of
     // KKHM ERP. They stay open exactly as before so they keep working; securing them is separate work.
     match /payroll_data/{doc=**} { allow read, write: if true; }
