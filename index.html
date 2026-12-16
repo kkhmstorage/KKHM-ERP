@@ -12235,6 +12235,17 @@
         const PH_WIN_TO = 17 * 60 + 15;     // 5:15 PM
         const PH_REASONS = ['Parent call', 'Online exam', 'Project work', 'Urgent'];
         const PH_BAN_DAYS = [1, 3, 7, 14];
+        const PH_BAN_HOURS = [1, 2, 3, 6];
+        // A ban for hours ends at an exact time (untilAt); a ban for days ends after its last day (until).
+        function phBanActive(b) {
+            if (!b) return false;
+            if (b.untilAt) return (window.__phNow || new Date()) < new Date(b.untilAt);
+            return !!b.until && b.until >= phIST().date;
+        }
+        function phBanText(b) {
+            if (!b) return '';
+            return b.untilAt ? `until ${phFmtTime(b.untilAt)}` : `until ${phFmtDate(b.until)} (end of day)`;
+        }
         const phBoardRef = doc(firestore, 'phone_register', 'board');
         const phConfigRef = doc(firestore, 'phone_register', 'config');
         window.phBoard = null;              // { slots: {A1: {...}}, ver, last }
@@ -12293,7 +12304,7 @@
         function phView(s) {
             const today = phIST().date;
             if (!s || !s.adm) return { kind: 'empty', banned: false, perm: null, permLive: null, overdue: false };
-            const banned = !!(s.ban && s.ban.until && s.ban.until >= today);
+            const banned = phBanActive(s.ban);
             const perm = (s.perm && s.perm.date === today) ? s.perm : null;
             const permLive = phPermLive(perm) ? perm : null;
             const overdue = s.st === 'out' && !!perm && !!perm.to && !phInWindow() && phIST().mins > phToMins(perm.to);
@@ -12430,7 +12441,7 @@
                     phStamp(s, now, who);
                     return { label: `${code} ${phName(s)}: returned (In)` };
                 }
-                if (v.banned) return `${code} is BANNED until ${phFmtDate(s.ban.until)}. The phone cannot be given.`;
+                if (v.banned) return `${code} is BANNED ${phBanText(s.ban)}. The phone cannot be given.`;
                 if (v.out) return `${code} is already Out.`;
                 const inWin = now.mins >= PH_WIN_FROM && now.mins <= PH_WIN_TO;
                 let detail = '';
@@ -12455,8 +12466,12 @@
             return r;
         };
 
-        window.phBan = async function(code, days) {
-            const r = await phChange(days ? 'ban' : 'unban', (slots, now, cur, who) => {
+        window.phBan = async function(code, amount, unit) {
+            unit = unit === 'hours' ? 'hours' : 'days';
+            amount = parseInt(amount, 10) || 0;
+            if (amount && (amount < 1 || amount > (unit === 'hours' ? 168 : 90))) { window.showToast(unit === 'hours' ? 'Hours must be 1 to 168.' : 'Days must be 1 to 90.', 'error'); return { ok: false }; }
+            const days = amount;
+            const r = await phChange(amount ? 'ban' : 'unban', (slots, now, cur, who) => {
                 const s = slots[code];
                 if (!s || !s.adm) return 'This slot is empty.';
                 if (!days) {
@@ -12465,10 +12480,15 @@
                     phStamp(s, now, who);
                     return { label: `${code} ${phName(s)}: ban lifted` };
                 }
-                const until = phAddDays(now.date, days - 1);
-                s.ban = { until, days, at: now.iso, byName: who.name };
+                if (unit === 'hours') {
+                    const untilAt = new Date(new Date(now.iso).getTime() + amount * 3600000).toISOString();
+                    const endDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(untilAt));
+                    s.ban = { until: endDate, untilAt, hours: amount, at: now.iso, byName: who.name };
+                } else {
+                    s.ban = { until: phAddDays(now.date, days - 1), days, at: now.iso, byName: who.name };
+                }
                 phStamp(s, now, who);
-                return { label: `${code} ${phName(s)}: banned for ${days} day${days > 1 ? 's' : ''} (to ${phFmtDate(until)})` };
+                return { label: `${code} ${phName(s)}: banned for ${amount} ${unit === 'hours' ? 'hour' : 'day'}${amount > 1 ? 's' : ''} (${phBanText(s.ban)})` };
             });
             phToast(r);
             if (r.ok) window.phCloseModal();
@@ -12610,7 +12630,7 @@
             const rcMarked = rc && rc.empty[code];
             let extra = '';
             if (v.banned && v.out) extra = '<div class="text-[10px] font-black text-rose-700">OUT - collect!</div>';
-            else if (v.banned) extra = `<div class="text-[10px] font-bold text-rose-700">to ${phEsc(phFmtDate(s.ban.until))}</div>`;
+            else if (v.banned) extra = `<div class="text-[10px] font-bold text-rose-700 truncate">${phEsc(s.ban.untilAt ? 'to ' + phFmtTime(s.ban.untilAt).split(', ').pop() : 'to ' + phFmtDate(s.ban.until))}</div>`;
             else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phFmtClock(v.perm.to))})</div>`;
             else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${v.perm.to ? ' · till ' + phEsc(phFmtClock(v.perm.to)) : ''}</div>`;
             const ring = rc ? (rcMarked ? 'ring-4 ring-rose-500 border-rose-500 bg-rose-100' : (rcOut ? 'ring-2 ring-amber-400' : 'opacity-40')) : '';
@@ -12842,7 +12862,7 @@
             const std = phStudent(s.adm);
             const today = phIST().date;
             const inWin = phInWindow();
-            const banBox = v.banned ? `<div class="rounded-2xl bg-rose-600 text-white p-4 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">BANNED - DO NOT GIVE</div><div class="text-sm font-bold">until ${phEsc(phFmtDate(s.ban.until))} (by ${phEsc(s.ban.byName || '')})</div>${v.out ? '<div class="mt-2 bg-white text-rose-700 rounded-lg py-1 font-black text-sm">This phone is OUT - collect it</div>' : ''}</div>` : '';
+            const banBox = v.banned ? `<div class="rounded-2xl bg-rose-600 text-white p-4 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">BANNED - DO NOT GIVE</div><div class="text-sm font-bold">${phEsc(phBanText(s.ban))} (by ${phEsc(s.ban.byName || '')})</div>${v.out ? '<div class="mt-2 bg-white text-rose-700 rounded-lg py-1 font-black text-sm">This phone is OUT - collect it</div>' : ''}</div>` : '';
             const permBox = v.perm ? `<div class="rounded-xl ${v.overdue ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission today:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${v.overdue ? ' - OVERDUE, collect the phone' : ''}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div></div>` : '';
             let main = '';
             if (v.out) main = phBtn('<i class="fas fa-box mr-1"></i> Mark In (returned)', `window.phMark('${code}','in')`, 'bg-emerald-600 text-white');
@@ -12865,7 +12885,11 @@
                     <div class="text-xs mt-0.5"><span class="font-black px-1.5 py-0.5 rounded ${PH_STYLE[v.out ? 'out' : 'in'].chip}">${v.out ? 'Out' : 'In'}</span> <span class="text-slate-500">recorded ${phEsc(phFmtTime(s.at))} by ${phEsc(s.byName || '')}</span></div></div></div>
                 ${banBox}${permBox}${main}
                 <div class="border-t pt-4"><div class="text-xs font-black text-slate-500 uppercase mb-2">Ban this phone</div>
-                    <div class="grid grid-cols-4 gap-2">${PH_BAN_DAYS.map(d => `<button type="button" onclick="window.phBan('${code}',${d})" class="py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm">${d} day${d > 1 ? 's' : ''}</button>`).join('')}</div>
+                    <div class="grid grid-cols-4 gap-2">${PH_BAN_HOURS.map(d => `<button type="button" onclick="window.phBan('${code}',${d},'hours')" class="py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm">${d} hr${d > 1 ? 's' : ''}</button>`).join('')}</div>
+                    <div class="grid grid-cols-4 gap-2 mt-2">${PH_BAN_DAYS.map(d => `<button type="button" onclick="window.phBan('${code}',${d},'days')" class="py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm">${d} day${d > 1 ? 's' : ''}</button>`).join('')}</div>
+                    <div class="flex gap-2 mt-2"><input id="phBanN" type="number" min="1" max="168" inputmode="numeric" placeholder="Other" class="w-24 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold">
+                        <select id="phBanUnit" class="flex-1 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold"><option value="hours">hours</option><option value="days">days</option></select>
+                        <button type="button" onclick="window.phBan('${code}', document.getElementById('phBanN').value, document.getElementById('phBanUnit').value)" class="px-4 rounded-lg bg-rose-600 text-white font-black text-sm">Ban</button></div>
                     ${v.banned ? `<div class="mt-2">${phBtn('<i class="fas fa-unlock mr-1"></i> Lift ban', `window.phBan('${code}',0)`, 'bg-slate-800 text-white')}</div>` : ''}</div>
                 <div class="border-t pt-4 space-y-2"><div class="text-xs font-black text-slate-500 uppercase">Slot</div>
                     <div class="flex gap-2"><select id="phMoveTo" class="flex-1 px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm font-bold"><option value="">Move to empty slot...</option>${otherFree.map(c => `<option>${c}</option>`).join('')}</select>
@@ -12902,7 +12926,7 @@
             const slots = window.phBoard.slots || {};
             const banned = phAllCodes().filter(c => phView(slots[c]).banned);
             const toGive = phAllCodes().filter(c => { const v = phView(slots[c]); return v.kind === 'in'; });
-            const list = banned.map(c => `<div class="flex justify-between gap-2 px-3 py-2 text-sm"><span class="font-black text-rose-700">${c}</span><span class="flex-1 font-semibold text-slate-700 truncate">${phEsc(phName(slots[c]))}</span><span class="text-xs text-slate-500">to ${phEsc(phFmtDate(slots[c].ban.until))}</span></div>`).join('');
+            const list = banned.map(c => `<div class="flex justify-between gap-2 px-3 py-2 text-sm"><span class="font-black text-rose-700">${c}</span><span class="flex-1 font-semibold text-slate-700 truncate">${phEsc(phName(slots[c]))}</span><span class="text-xs text-slate-500">${phEsc(phBanText(slots[c].ban))}</span></div>`).join('');
             phModal('Give to all', `
                 ${banned.length ? `<div class="rounded-2xl border-2 border-rose-400 bg-rose-50"><div class="px-3 py-2 bg-rose-600 text-white font-black text-sm rounded-t-xl"><i class="fas fa-ban mr-1"></i> Step 1: remove these ${banned.length} banned phone${banned.length > 1 ? 's' : ''} from the box</div><div class="divide-y">${list}</div></div>
                 <label class="flex items-center gap-2 text-sm font-bold text-slate-700"><input id="phBannedOut" type="checkbox" class="w-5 h-5"> I have taken the banned phones out of the box</label>` : '<div class="text-sm text-emerald-700 font-bold"><i class="fas fa-check-circle mr-1"></i> No banned phones today.</div>'}
@@ -13042,7 +13066,7 @@
             }
             if (!m || !m.slot) return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-mobile-alt text-4xl text-slate-300"></i><p class="font-black text-slate-700 mt-3">No phone slot</p><p class="text-sm text-slate-500 mt-1">No phone slot is recorded for this student.</p></div>`;
             const today = phIST().date;
-            const banned = !!(m.ban && m.ban.until && m.ban.until >= today);
+            const banned = phBanActive(m.ban);
             const perm = (m.perm && m.perm.date === today) ? m.perm : null;
             const out = m.st === 'out';
             return `<div class="space-y-4">
@@ -13050,7 +13074,7 @@
                     <div class="text-xs font-bold uppercase tracking-widest text-emerald-300">Phone box &amp; slot</div>
                     <div class="text-4xl font-black mt-1">Box ${phEsc(m.box || m.slot.charAt(0))} – Slot ${phEsc(m.slot)}</div>
                 </div>
-                ${banned ? `<div class="rounded-2xl bg-rose-600 text-white p-5 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">Phone banned</div><div class="text-sm font-bold">until ${phEsc(phFmtDate(m.ban.until))} (inclusive)</div></div>` : ''}
+                ${banned ? `<div class="rounded-2xl bg-rose-600 text-white p-5 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">Phone banned</div><div class="text-sm font-bold">${phEsc(phBanText(m.ban))}</div></div>` : ''}
                 <div class="bg-white rounded-2xl border p-5">
                     <div class="text-xs font-black text-slate-500 uppercase">Phone status - last recorded by staff</div>
                     <div class="mt-2 flex items-center gap-3"><span class="text-lg font-black px-3 py-1 rounded-lg ${out ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white'}">${out ? 'Out (with student)' : 'In (in the box)'}</span></div>
