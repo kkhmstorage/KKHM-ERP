@@ -11437,6 +11437,29 @@
             return r;
         };
 
+        // While staff are looking at the saved copy (live data still loading), nothing is saved:
+        // the change is undone on screen and the person is told to try again in a moment.
+        const liveSaveDB = window.saveDB;
+        window.saveDB = function() {
+            if (window.staleView) {
+                try { db = JSON.parse(window.staleView); normalizeDB(); window.renderApp(); } catch (e) {}
+                window.showToast('ഏറ്റവും പുതിയ വിവരങ്ങൾ എത്തുന്നു — മാറ്റം save ചെയ്തില്ല, കുറച്ച് നിമിഷം കഴിഞ്ഞ് വീണ്ടും ചെയ്യുക. (Latest data still loading. Not saved - please try again in a moment.)', 'error');
+                return;
+            }
+            return liveSaveDB.apply(this, arguments);
+        };
+        window.showStaleBanner = function(on) {
+            let b = document.getElementById('staleBanner');
+            if (!on) { if (b) b.remove(); return; }
+            if (b) return;
+            b = document.createElement('div');
+            b.id = 'staleBanner';
+            b.setAttribute('role', 'status');
+            b.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:70;background:#fef3c7;color:#92400e;border:1px solid #fcd34d;border-radius:999px;padding:5px 14px;font:600 12px system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.12);white-space:nowrap;pointer-events:none';
+            b.innerHTML = '<i class="fas fa-sync fa-spin" style="margin-right:6px"></i>പുതിയ വിവരങ്ങൾ എത്തുന്നു… (Syncing)';
+            document.body.appendChild(b);
+        };
+
         // ---------- Parent requests ----------
         window.isAuthParent = function() {
             return !!(window.authRole && window.authRole.role === 'parent' && window.currentUser && window.currentUser.role === 'parent');
@@ -12140,18 +12163,22 @@
                 try {
                     const c = localStorage.getItem('kkhm_erp_cached_database');
                     if (c) { db = JSON.parse(c); normalizeDB(); initBranding(); }
-                    // A parent cannot change anything, so their page can open from the saved copy
-                    // straight away. (Staff wait for the live copy, so an early edit is never lost.)
+                    // Everyone opens from the saved copy straight away. Parents cannot change anything;
+                    // staff see it read-only (window.staleView) until the live copy has loaded, so an
+                    // early edit can never overwrite newer changes or be lost without notice.
                     const saved = JSON.parse(localStorage.getItem('kkhm_auth_role') || 'null');
-                    if (c && saved && saved.uid === fbUser.uid && saved.role === 'parent') {
+                    if (c && saved && saved.uid === fbUser.uid && saved.key !== RECOVERY_KEY) {
                         window.authRole = saved;
                         window.authUid = fbUser.uid;
-                        window.parentView = true;
+                        window.parentView = saved.role === 'parent';
+                        if (saved.role !== 'parent') { window.staleView = c; window.showStaleBanner(true); }
                         const cu = buildCurrentUser(saved);
                         if (cu) {
                             window.currentUser = cu;
-                            const seen = localStorage.getItem('kkhm_notice_seen_' + cu.data.admNo);
-                            if (seen) cu.data.lastReadNoticeId = seen;
+                            if (cu.role === 'parent' && cu.data) {
+                                const seen = localStorage.getItem('kkhm_notice_seen_' + cu.data.admNo);
+                                if (seen) cu.data.lastReadNoticeId = seen;
+                            }
                             const ls = document.getElementById('loginScreen');
                             if (ls) ls.classList.add('hidden', 'opacity-0', 'pointer-events-none');
                             document.getElementById('appContainer')?.classList.remove('hidden');
@@ -12163,6 +12190,8 @@
                     }
                 } catch (e) { console.warn('KKHM ERP: saved copy not shown', e); }
                 const ok = await window.startAuthSession(fbUser, true, { refresh: shown });
+                window.staleView = null;
+                window.showStaleBanner(false);
                 normalizeDB();
                 initBranding();
                 if (window.initPWA) window.initPWA();
