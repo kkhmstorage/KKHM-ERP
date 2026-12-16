@@ -9,6 +9,30 @@
     <link rel="apple-touch-icon" href="ios/180.png">
     <link rel="manifest" href="manifest.json">
     <title>KKHM Islamic & Arts College ERP</title>
+    <script>
+        // A saved session: show a splash, not the login page, while the session is checked.
+        (function () {
+            var d = document.documentElement;
+            window.kkhmEndBoot = function () { d.classList.remove('kkhm-boot'); };
+            try {
+                if (localStorage.getItem('kkhm_auth_role') || localStorage.getItem('kkhm_erp_user')) {
+                    d.classList.add('kkhm-boot');
+                    // Never leave anyone on the splash: after 25 s fall back to whatever is behind it.
+                    setTimeout(window.kkhmEndBoot, 25000);
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <style>
+        html.kkhm-boot #loginScreen { display: none !important; }
+        #bootSplash { display: none; }
+        html.kkhm-boot #bootSplash { display: flex; position: fixed; inset: 0; z-index: 60; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #022c22; color: #ecfdf5; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; text-align: center; }
+        #bootSplash img { width: 88px; height: 88px; border-radius: 50%; background: #fff; border: 4px solid #fff; object-fit: cover; }
+        #bootSplash .bs-name { font-weight: 800; font-size: 17px; letter-spacing: .3px; }
+        #bootSplash .bs-sub { font-size: 12px; color: #a7f3d0; }
+        #bootSplash .bs-spin { width: 30px; height: 30px; border: 3px solid rgba(255,255,255,.25); border-top-color: #34d399; border-radius: 50%; animation: bsSpin .8s linear infinite; margin-top: 6px; }
+        @keyframes bsSpin { to { transform: rotate(360deg); } }
+    </style>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -114,6 +138,14 @@
     </div>
 
     <video autoplay muted loop id="video-background"></video>
+
+    <!-- Start-up splash (shown instead of the login page while a saved session opens) -->
+    <div id="bootSplash" aria-live="polite">
+        <img src="logo.png" alt="">
+        <div class="bs-name">KKHM ISLAMIC &amp; ARTS COLLEGE</div>
+        <div class="bs-spin"></div>
+        <div class="bs-sub">Opening… / തുറക്കുന്നു…</div>
+    </div>
 
     <!-- Login Screen (Instantly visible without any delay) -->
     <div id="loginScreen" class="fixed inset-0 z-50 flex items-center justify-center bg-cover bg-center transition-opacity duration-300" style="background-image: url('bg.jpg');">
@@ -1595,6 +1627,7 @@
                     if (app) app.classList.remove('hidden');
                     window.setupNavigation();
                     window.renderApp();
+                    window.kkhmEndBoot && window.kkhmEndBoot();
                     return true;
                 } catch(e) {}
             }
@@ -2572,7 +2605,7 @@
             } else { err.classList.remove('hidden'); err.innerText = "Invalid Credentials! Check username/password."; }
         }
 
-        window.logout = function() { window.currentUser = null; localStorage.removeItem('kkhm_erp_user'); document.getElementById('appContainer').classList.add('hidden'); document.getElementById('loginScreen').classList.remove('hidden', 'opacity-0', 'pointer-events-none'); document.getElementById('username').value = ''; document.getElementById('password').value = ''; }
+        window.logout = function() { window.kkhmEndBoot && window.kkhmEndBoot(); window.currentUser = null; localStorage.removeItem('kkhm_erp_user'); document.getElementById('appContainer').classList.add('hidden'); document.getElementById('loginScreen').classList.remove('hidden', 'opacity-0', 'pointer-events-none'); document.getElementById('username').value = ''; document.getElementById('password').value = ''; }
         window.toggleSidebar = function() { document.getElementById('sidebar').classList.toggle('-translate-x-full'); }
 
         window.setupNavigation = function() {
@@ -11019,6 +11052,7 @@
         }
 
         function showLoginScreen() {
+            window.kkhmEndBoot && window.kkhmEndBoot();
             const app = document.getElementById('appContainer');
             if (app) app.classList.add('hidden');
             const ls = document.getElementById('loginScreen');
@@ -11307,6 +11341,7 @@
             window.setupNavigation();
             if (keepTab) window.currentTab = keepTab;
             window.renderApp();
+            window.kkhmEndBoot && window.kkhmEndBoot();
 
             if (cu.role === 'parent') window.loadMyRequests();
             if (cu.role === 'admin') window.processParentRequests();
@@ -12122,6 +12157,7 @@
                             document.getElementById('appContainer')?.classList.remove('hidden');
                             window.setupNavigation();
                             window.renderApp();
+                            window.kkhmEndBoot && window.kkhmEndBoot();
                             shown = true;
                         }
                     }
@@ -12157,7 +12193,7 @@
         };
 
         // Start App
-        window.secureBoot();
+        window.secureBoot().catch(e => { console.error('KKHM ERP: start-up failed', e); showLoginScreen(); });
     </script>
 </body>
 </html>
