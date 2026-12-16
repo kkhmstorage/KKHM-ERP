@@ -12341,27 +12341,43 @@
                     const cur = snap.exists() ? snap.data() : { slots: {}, ver: 0, last: null };
                     const before = JSON.parse(JSON.stringify(cur.slots || {}));
                     const slots = JSON.parse(JSON.stringify(cur.slots || {}));
+                    const beforeLists = { none: JSON.parse(JSON.stringify(cur.none || {})), keep: JSON.parse(JSON.stringify(cur.keep || {})) };
+                    const lists = { none: JSON.parse(JSON.stringify(cur.none || {})), keep: JSON.parse(JSON.stringify(cur.keep || {})) };
                     const now = phIST();
-                    const out = mutate(slots, now, cur, who);
+                    const out = mutate(slots, now, cur, who, lists);
                     if (typeof out === 'string') return { ok: false, msg: out };
                     const changed = phAllCodes().filter(c => JSON.stringify(before[c] || null) !== JSON.stringify(slots[c] || null));
-                    if (!changed.length && !opts.allowEmpty) return { ok: false, msg: out.none || 'Nothing to change.' };
+                    const listChanged = {};
+                    ['none', 'keep'].forEach(k => {
+                        new Set([...Object.keys(beforeLists[k]), ...Object.keys(lists[k])]).forEach(adm => {
+                            if (JSON.stringify(beforeLists[k][adm] || null) !== JSON.stringify(lists[k][adm] || null)) (listChanged[k] = listChanged[k] || {})[adm] = beforeLists[k][adm] || null;
+                        });
+                        Object.keys(lists[k]).forEach(adm => { if (!lists[k][adm]) delete lists[k][adm]; });
+                    });
+                    if (!changed.length && !Object.keys(listChanged).length && !opts.allowEmpty) return { ok: false, msg: out.none || 'Nothing to change.' };
                     const ver = (cur.ver || 0) + 1;
                     const prev = {};
                     changed.forEach(c => { prev[c] = before[c] || null; });
                     Object.keys(slots).forEach(c => { if (!slots[c]) delete slots[c]; });
-                    const last = opts.isUndo ? null : { ver, action, label: out.label, byUid: who.uid, byName: who.name, at: now.iso, before: prev };
-                    tx.set(phBoardRef, { slots, ver, last, updatedAt: now.iso });
-                    // Student records: everyone who was or is in a changed slot.
+                    const last = opts.isUndo ? null : { ver, action, label: out.label, byUid: who.uid, byName: who.name, at: now.iso, before: prev, beforeLists: listChanged };
+                    tx.set(phBoardRef, { slots, none: lists.none, keep: lists.keep, ver, last, updatedAt: now.iso });
+                    // Student records: everyone who was or is in a changed slot or list.
                     const adms = new Set();
                     changed.forEach(c => { if (before[c] && before[c].adm) adms.add(String(before[c].adm)); if (slots[c] && slots[c].adm) adms.add(String(slots[c].adm)); });
+                    Object.values(listChanged).forEach(m => Object.keys(m).forEach(a => adms.add(String(a))));
                     adms.forEach(adm => {
                         const code = phAllCodes().find(c => slots[c] && String(slots[c].adm) === adm);
                         const s = code ? slots[code] : null;
+                        const nn = lists.none[adm], kk = lists.keep[adm];
                         tx.set(doc(firestore, 'phone_status', adm), s ? {
-                            admNo: adm, slot: code, box: code.charAt(0), st: s.st || 'in', at: s.at || now.iso, byName: s.byName || who.name,
+                            admNo: adm, kind: 'slot', slot: code, box: code.charAt(0), st: s.st || 'in', at: s.at || now.iso, byName: s.byName || who.name,
                             ban: s.ban || null, perm: s.perm || null, updatedAt: now.iso
-                        } : { admNo: adm, slot: null, box: null, st: null, at: now.iso, byName: who.name, ban: null, perm: null, updatedAt: now.iso });
+                        } : {
+                            admNo: adm, kind: nn ? 'none' : (kk ? 'keep' : null), slot: null, box: null, st: null,
+                            at: (nn || kk || {}).at || now.iso, byName: (nn || kk || {}).byName || who.name,
+                            keep: kk ? { reason: kk.reason, note: kk.note || '', until: kk.until || null } : null,
+                            note: nn ? (nn.note || '') : '', ban: null, perm: null, updatedAt: now.iso
+                        });
                     });
                     tx.set(doc(collection(firestore, 'phone_log')), {
                         at: now.iso, date: now.date, byUid: who.uid, byName: who.name, action, label: out.label,
@@ -12442,6 +12458,9 @@
                 if (slots[code] && slots[code].adm) return `${code} is already taken by ${phName(slots[code])}.`;
                 const other = phAllCodes().find(c => slots[c] && String(slots[c].adm) === String(std.admNo));
                 if (other) return `${std.name} already has slot ${other}. Use Move instead.`;
+                const L = phListsOf(cur);
+                if (L.none[std.admNo]) return `${std.name} is on the "No phone" list. Remove from that list first.`;
+                if (L.keep[std.admNo]) return `${std.name} is on the "Allowed to keep phone" list. Remove from that list first.`;
                 slots[code] = phStamp({ adm: String(std.admNo), name: std.name, cls: std.class || '', st: 'in' }, now, who);
                 return { label: `${code} assigned to ${std.name} (${std.admNo})` };
             });
@@ -12523,12 +12542,16 @@
             if (!b || !b.last) { window.showToast('Nothing to undo.', 'error'); return; }
             const want = b.last;
             if (!confirm(`Undo: "${want.label}" (by ${want.byName}, ${phFmtTime(want.at)})?`)) return;
-            const r = await phChange('undo', (slots, now, cur) => {
+            const r = await phChange('undo', (slots, now, cur, who, lists) => {
                 if (!cur.last || cur.last.ver !== want.ver || cur.ver !== want.ver) return 'Cannot undo: the phones were changed again after that action.';
                 Object.keys(cur.last.before || {}).forEach(c => {
                     const v = cur.last.before[c];
                     if (v) slots[c] = v; else delete slots[c];
                 });
+                const bl = cur.last.beforeLists || {};
+                ['none', 'keep'].forEach(k => Object.keys(bl[k] || {}).forEach(adm => {
+                    if (bl[k][adm]) lists[k][adm] = bl[k][adm]; else delete lists[k][adm];
+                }));
                 return { label: `Undo: ${cur.last.label}` };
             }, { isUndo: true, allowEmpty: true });
             phToast(r);
@@ -12576,9 +12599,13 @@
             const q = window.phSearch.trim().toLowerCase();
             if (q) {
                 const hits = phAllCodes().filter(c => c.toLowerCase() === q || c.toLowerCase().startsWith(q) || (slots[c] && slots[c].adm && (phName(slots[c]).toLowerCase().includes(q) || String(slots[c].adm).includes(q))));
-                return `<div class="text-xs font-bold text-slate-500 mb-2">${hits.length} match${hits.length === 1 ? '' : 'es'} for "${phEsc(window.phSearch)}"</div>
-                    <div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">${hits.map(phCard).join('') || '<div class="col-span-full text-sm text-slate-400 p-6 text-center">No slot or student found.</div>'}</div>`;
+                const L = phListsOf(window.phBoard);
+                const lhits = ['none', 'keep'].flatMap(k => Object.keys(L[k]).filter(a => a.includes(q) || phAdmName(a, L[k][a]).toLowerCase().includes(q)).map(a => phListRow(k, a, L[k][a])));
+                return `<div class="text-xs font-bold text-slate-500 mb-2">${hits.length + lhits.length} match${hits.length + lhits.length === 1 ? '' : 'es'} for "${phEsc(window.phSearch)}"</div>
+                    <div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">${hits.map(phCard).join('') || (lhits.length ? '' : '<div class="col-span-full text-sm text-slate-400 p-6 text-center">No slot or student found.</div>')}</div>
+                    ${lhits.length ? `<div class="mt-3 bg-white border rounded-xl divide-y">${lhits.join('')}</div>` : ''}`;
             }
+            if (window.phBox === 'X') return phOthersHTML();
             const codes = Array.from({ length: PH_SLOTS }, (_, i) => window.phBox + (i + 1));
             return `<div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">${codes.map(phCard).join('')}</div>`;
         }
@@ -12595,6 +12622,11 @@
             const all = phCounts(phAllCodes());
             const last = window.phBoard.last;
             const rc = window.phRC;
+            const L0 = phListsOf(window.phBoard);
+            const othersTab = (() => {
+                const act = window.phBox === 'X' && !window.phSearch;
+                return `<button type="button" onclick="window.phSetBox('X')" class="flex-1 py-2.5 rounded-xl font-black text-sm border-2 ${act ? 'bg-[#022c22] text-white border-[#022c22]' : 'bg-white text-slate-700 border-slate-200'}">Others<span class="block text-[10px] font-bold ${act ? 'text-emerald-200' : 'text-slate-400'}">${Object.keys(L0.none).length} none / ${Object.keys(L0.keep).length} keep</span></button>`;
+            })();
             const boxTabs = PH_BOXES.map(b => {
                 const c = phCounts(Array.from({ length: PH_SLOTS }, (_, i) => b + (i + 1)));
                 const act = window.phBox === b && !window.phSearch;
@@ -12626,7 +12658,7 @@
                 <div class="grid grid-cols-5 gap-2">
                     ${stat('Total', all.total, 'bg-white border text-slate-800')}${stat('In', all.in, 'bg-emerald-100 text-emerald-800')}${stat('Out', all.out, 'bg-amber-100 text-amber-800')}${stat('Banned', all.banned, 'bg-rose-100 text-rose-800')}${stat('Empty', all.empty, 'bg-slate-100 text-slate-500')}
                 </div>
-                <div class="flex gap-2">${boxTabs}</div>
+                <div class="flex gap-2">${boxTabs}${othersTab}</div>
                 <div class="relative"><i class="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
                     <input id="phSearchBox" type="search" value="${phEsc(window.phSearch)}" oninput="window.phSetSearch(this.value)" placeholder="Search slot (B7) or student name / adm. no" class="w-full pl-9 pr-3 py-3 rounded-xl border-2 border-slate-200 text-sm font-semibold focus:border-emerald-500 outline-none"></div>
                 <div id="phMain">${phMainHTML()}</div>
@@ -12635,6 +12667,125 @@
         };
         window.phSetBox = function(b) { window.phBox = b; window.phSearch = ''; window.renderApp(); };
         window.phSetSearch = function(v) { window.phSearch = v; phRefreshGridOnly(); };
+
+        // ---------- Others: students with no phone / allowed to keep their phone ----------
+        function phListsOf(b) { return { none: (b && b.none) || {}, keep: (b && b.keep) || {} }; }
+        function phTakenAdms() {
+            const b = window.phBoard || {};
+            const s = new Set(Object.values(b.slots || {}).filter(x => x && x.adm).map(x => String(x.adm)));
+            Object.keys(b.none || {}).forEach(a => s.add(String(a)));
+            Object.keys(b.keep || {}).forEach(a => s.add(String(a)));
+            return s;
+        }
+        function phAdmName(adm, e) { const st = phStudent(adm); return st ? st.name : ((e && e.name) || ''); }
+        const phKeepActive = e => !!e && (!e.until || e.until >= phIST().date);
+        function phListRow(kind, adm, e) {
+            const st = phStudent(adm) || {};
+            const isKeep = kind === 'keep';
+            const active = !isKeep || phKeepActive(e);
+            const tag = isKeep
+                ? `<span class="text-[10px] font-black px-1.5 py-0.5 rounded ${active ? 'bg-sky-600 text-white' : 'bg-slate-300 text-slate-600'}">${active ? 'Keeps phone' : 'Ended'}</span>`
+                : '<span class="text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-500 text-white">No phone</span>';
+            const sub = isKeep
+                ? `${phEsc(e.reason)}${e.note ? ' - ' + phEsc(e.note) : ''} · ${e.until ? (active ? 'until ' : 'ended ') + phEsc(phFmtDate(e.until)) : 'no end date'}`
+                : (e.note ? phEsc(e.note) : 'Does not keep a phone at college');
+            return `<div class="px-3 py-2.5 flex items-center gap-2"><div class="flex-1 min-w-0">
+                    <div class="flex items-center gap-2"><span class="font-bold text-sm text-slate-800 truncate">${phEsc(phAdmName(adm, e))}</span>${tag}</div>
+                    <div class="text-[11px] text-slate-500 truncate">${phEsc(adm)}${st.class ? ' · ' + phEsc(st.class) : ''} · ${sub}</div>
+                    <div class="text-[10px] text-slate-400">by ${phEsc(e.byName || '')}, ${phEsc(phFmtTime(e.at))}</div></div>
+                <button type="button" onclick="window.phListRemove('${kind}','${phEsc(adm)}')" class="px-3 py-2 rounded-lg border-2 border-slate-200 text-slate-600 text-xs font-bold">Remove</button></div>`;
+        }
+        function phOthersHTML() {
+            const L = phListsOf(window.phBoard);
+            const sec = (kind, title, icon, cls, hint) => {
+                const rows = Object.keys(L[kind]).sort((a, b) => phAdmName(a, L[kind][a]).localeCompare(phAdmName(b, L[kind][b]))).map(a => phListRow(kind, a, L[kind][a]));
+                return `<div class="bg-white rounded-2xl border overflow-hidden">
+                    <div class="px-4 py-3 ${cls} flex items-center justify-between gap-2"><div><div class="font-black text-sm"><i class="fas ${icon} mr-1"></i>${title} (${rows.length})</div><div class="text-[11px] opacity-80">${hint}</div></div>
+                    <button type="button" onclick="window.phListOpenAdd('${kind}')" class="bg-white text-slate-800 px-3 py-2 rounded-lg text-xs font-black whitespace-nowrap"><i class="fas fa-plus mr-1"></i>Add</button></div>
+                    <div class="divide-y">${rows.join('') || '<div class="p-4 text-sm text-slate-400 text-center">Nobody yet.</div>'}</div></div>`;
+            };
+            return `<div class="space-y-3">
+                ${sec('none', 'No phone', 'fa-mobile-alt', 'bg-slate-600 text-white', 'Students who do not keep a phone at college.')}
+                ${sec('keep', 'Allowed to keep phone', 'fa-user-shield', 'bg-sky-700 text-white', 'Students allowed to keep their phone all the time for a special reason.')}
+                <p class="text-[11px] text-slate-400 px-1">A student can be in only one place: a slot, "No phone" or "Allowed to keep phone". Give to all and Return check do not touch these students.</p></div>`;
+        }
+        window.phListOpenAdd = function(kind) {
+            const taken = phTakenAdms();
+            window._phPick = { kind, list: (db.students || []).filter(st => st.status !== 'discontinued' && !taken.has(String(st.admNo))) };
+            window._phSel = null;
+            const isKeep = kind === 'keep';
+            phModal(isKeep ? 'Allowed to keep phone' : 'No phone', `
+                <p class="text-sm text-slate-600">${isKeep ? 'Choose the student, the reason and, if it is for a limited time, the last day.' : 'Choose the student who does not keep a phone at college.'}</p>
+                <input type="search" oninput="window.phListPickFilter(this.value)" placeholder="Search name or admission no." class="w-full px-3 py-3 rounded-xl border-2 border-slate-200 text-sm font-semibold outline-none focus:border-emerald-500">
+                <div id="phPickList" class="max-h-56 overflow-y-auto divide-y border rounded-xl">${phListPickRows('')}</div>
+                <div id="phSelName" class="text-sm font-black text-emerald-700"></div>
+                ${isKeep ? `<div class="space-y-2"><div class="text-xs font-black text-slate-500 uppercase">Reason</div>
+                    <select id="phKeepReason" class="w-full px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm font-bold"><option value="">Choose...</option>${['Medical', 'Family need', 'Travel / day scholar', 'Studies / online classes', 'Other'].map(r => `<option>${r}</option>`).join('')}</select>
+                    <input id="phKeepNote" maxlength="120" placeholder="Note (who allowed it, details) - needed for Other" class="w-full px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm">
+                    <label class="block text-xs font-bold text-slate-500">Last day (leave empty if no end date)<input id="phKeepUntil" type="date" class="mt-1 w-full px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm"></label></div>`
+                : '<input id="phNoneNote" maxlength="120" placeholder="Note (optional)" class="w-full px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm">'}
+                ${phBtn('Save', `window.phListSave('${kind}')`, isKeep ? 'bg-sky-700 text-white' : 'bg-slate-700 text-white')}`);
+        };
+        function phListPickRows(q) {
+            const p = window._phPick; if (!p) return '';
+            q = (q || '').trim().toLowerCase();
+            const rows = p.list.filter(s => !q || String(s.admNo).includes(q) || String(s.name || '').toLowerCase().includes(q)).slice(0, 60);
+            return rows.map(s => `<button type="button" data-adm="${phEsc(s.admNo)}" onclick="window.phListPick('${phEsc(s.admNo)}')" class="ph-pick w-full text-left px-3 py-2.5 hover:bg-emerald-50 flex justify-between gap-2 ${window._phSel === String(s.admNo) ? 'bg-emerald-100' : ''}"><span class="font-bold text-sm text-slate-800">${phEsc(s.name)}</span><span class="text-xs text-slate-500 whitespace-nowrap">${phEsc(s.admNo)} · ${phEsc(s.class || '')}</span></button>`).join('') || '<div class="p-4 text-sm text-slate-400 text-center">No student without a slot or list matches.</div>';
+        }
+        window.phListPickFilter = function(q) { const el = document.getElementById('phPickList'); if (el) el.innerHTML = phListPickRows(q); };
+        window.phListPick = function(adm) {
+            window._phSel = String(adm);
+            document.querySelectorAll('.ph-pick').forEach(b => b.classList.toggle('bg-emerald-100', b.getAttribute('data-adm') === String(adm)));
+            const st = phStudent(adm);
+            const el = document.getElementById('phSelName'); if (el) el.innerHTML = st ? `<i class="fas fa-check-circle mr-1"></i>${phEsc(st.name)} (${phEsc(st.admNo)})` : '';
+        };
+        window.phListSave = function(kind) {
+            const adm = window._phSel;
+            if (!adm) { window.showToast('Choose the student first.', 'error'); return; }
+            if (kind === 'keep') {
+                const reason = (document.getElementById('phKeepReason') || {}).value || '';
+                const note = ((document.getElementById('phKeepNote') || {}).value || '').trim();
+                const until = (document.getElementById('phKeepUntil') || {}).value || '';
+                if (!reason) { window.showToast('Choose the reason.', 'error'); return; }
+                if (reason === 'Other' && !note) { window.showToast('Write a short note for Other.', 'error'); return; }
+                if (until && until < phIST().date) { window.showToast('The last day cannot be in the past.', 'error'); return; }
+                return window.phListAdd('keep', adm, { reason, note, until: until || null });
+            }
+            return window.phListAdd('none', adm, { note: ((document.getElementById('phNoneNote') || {}).value || '').trim() });
+        };
+        window.phListAdd = async function(kind, adm, info) {
+            const std = phStudent(adm);
+            if (!std) { window.showToast('Student not found.', 'error'); return; }
+            const r = await phChange(kind === 'keep' ? 'keep_add' : 'none_add', (slots, now, cur, who, lists) => {
+                const a = String(std.admNo);
+                const code = phAllCodes().find(c => slots[c] && String(slots[c].adm) === a);
+                if (code) return `${std.name} has slot ${code}. Clear the slot first.`;
+                if (lists.none[a]) return `${std.name} is already on the "No phone" list.`;
+                if (lists.keep[a]) return `${std.name} is already on the "Allowed to keep phone" list.`;
+                const e = { name: std.name, cls: std.class || '', at: now.iso, byName: who.name };
+                if (kind === 'keep') { Object.assign(e, { reason: info.reason, note: (info.note || '').slice(0, 120), until: info.until || null }); lists.keep[a] = e; }
+                else { e.note = (info.note || '').slice(0, 120); lists.none[a] = e; }
+                return { label: kind === 'keep'
+                    ? `${std.name} (${a}) allowed to keep phone - ${info.reason}${info.note ? ': ' + info.note : ''}${info.until ? ', until ' + phFmtDate(info.until) : ''}`
+                    : `${std.name} (${a}) marked: no phone` };
+            });
+            phToast(r);
+            if (r.ok) window.phCloseModal();
+            return r;
+        };
+        window.phListRemove = async function(kind, adm) {
+            const L = phListsOf(window.phBoard);
+            const e = L[kind][adm];
+            if (!e) return;
+            if (!confirm(`Remove ${phAdmName(adm, e)} from "${kind === 'keep' ? 'Allowed to keep phone' : 'No phone'}"?`)) return;
+            const r = await phChange(kind === 'keep' ? 'keep_remove' : 'none_remove', (slots, now, cur, who, lists) => {
+                if (!lists[kind][adm]) return 'Already removed.';
+                delete lists[kind][adm];
+                return { label: `${phAdmName(adm, e)} (${adm}) removed from ${kind === 'keep' ? '"Allowed to keep phone"' : '"No phone"'}` };
+            });
+            phToast(r);
+            return r;
+        };
 
         // ---------- modal ----------
         window.phCloseModal = function() { const m = document.getElementById('phModal'); if (m) m.remove(); if (window.currentTab === 'phones') phRefreshGridOnly(); };
@@ -12655,7 +12806,7 @@
             const s = ((window.phBoard && window.phBoard.slots) || {})[code];
             const v = phView(s);
             if (v.kind === 'empty') {
-                const taken = new Set(Object.values((window.phBoard && window.phBoard.slots) || {}).filter(x => x && x.adm).map(x => String(x.adm)));
+                const taken = phTakenAdms();
                 window._phPick = { code, list: (db.students || []).filter(st => st.status !== 'discontinued' && !taken.has(String(st.admNo))) };
                 phModal(`Slot ${code} - Empty`, `
                     <p class="text-sm text-slate-600">Assign this slot to a student who keeps a phone.</p>
@@ -12847,6 +12998,15 @@
         function phMineHTML() {
             const m = window.phMine;
             if (m === undefined) { window.phLoadMine(); return '<div class="text-center text-slate-500 py-10"><i class="fas fa-spinner fa-spin text-2xl"></i></div>'; }
+            if (m && !m.slot && m.kind === 'none') return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-mobile-alt text-4xl text-slate-400"></i><p class="font-black text-slate-700 mt-3">No phone</p><p class="text-sm text-slate-500 mt-1">Recorded by staff: this student does not keep a phone at college.</p><p class="text-[11px] text-slate-400 mt-2">Recorded ${phEsc(phFmtTime(m.at))}${m.byName ? ' by ' + phEsc(m.byName) : ''}</p></div>`;
+            if (m && !m.slot && m.kind === 'keep' && m.keep) {
+                const active = !m.keep.until || m.keep.until >= phIST().date;
+                return `<div class="space-y-4"><div class="bg-sky-700 text-white rounded-2xl p-6 text-center shadow">
+                    <i class="fas fa-user-shield text-3xl"></i><div class="text-2xl font-black mt-2">${active ? 'Allowed to keep phone' : 'Permission ended'}</div>
+                    <div class="text-sm mt-1 text-sky-100">Reason: ${phEsc(m.keep.reason)}${m.keep.note ? ' - ' + phEsc(m.keep.note) : ''}</div>
+                    <div class="text-sm font-bold mt-1">${m.keep.until ? (active ? 'Until ' : 'Ended ') + phEsc(phFmtDate(m.keep.until)) : 'No end date'}</div></div>
+                    <p class="text-[11px] text-slate-400 px-1">Last recorded by staff ${phEsc(phFmtTime(m.at))}${m.byName ? ' by ' + phEsc(m.byName) : ''}.${active ? '' : ' Please contact the office about a phone slot.'}</p></div>`;
+            }
             if (!m || !m.slot) return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-mobile-alt text-4xl text-slate-300"></i><p class="font-black text-slate-700 mt-3">No phone slot</p><p class="text-sm text-slate-500 mt-1">No phone slot is recorded for this student.</p></div>`;
             const today = phIST().date;
             const banned = !!(m.ban && m.ban.until && m.ban.until >= today);
