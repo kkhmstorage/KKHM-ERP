@@ -12291,13 +12291,48 @@
             const m = phToMins(hm), H = Math.floor(m / 60), M = m % 60;
             return `${((H + 11) % 12) + 1}:${String(M).padStart(2, '0')} ${H < 12 ? 'AM' : 'PM'}`;
         }
-        const phPermSpan = p => p && p.from && p.to ? `${phFmtClock(p.from)} - ${phFmtClock(p.to)}` : '';
-        // A permission lets the phone be given again today only inside its allowed time.
+        // A permission is for some hours today (from / to = "HH:MM") or for whole days (fromDate / toDate).
+        const phPermSpan = p => !p ? '' : (p.mode === 'days'
+            ? (p.fromDate === p.toDate ? `all day ${phFmtDate(p.toDate)}` : `${phFmtDate(p.fromDate)} - ${phFmtDate(p.toDate)}`)
+            : (p.from && p.to ? `${phFmtClock(p.from)} - ${phFmtClock(p.to)}` : ''));
+        const phPermTill = p => !p ? '' : (p.mode === 'days' ? phFmtDate(p.toDate).replace(/ \d{4}$/, '') : (p.to ? phFmtClock(p.to) : ''));
+        // The permission that still matters today (to show it, and to see if it is overdue).
+        function phPermCurrent(p) {
+            if (!p) return null;
+            const today = phIST().date;
+            if (p.mode === 'days') return p.fromDate <= today ? p : null;
+            return p.date === today ? p : null;
+        }
+        // A permission lets the phone be given only inside its allowed time.
         function phPermLive(p) {
-            if (!p || p.date !== phIST().date) return false;
+            if (!p) return false;
+            const t = phIST();
+            if (p.mode === 'days') return t.date >= p.fromDate && t.date <= p.toDate;
+            if (p.date !== t.date) return false;
             if (!p.from || !p.to) return true;
-            const m = phIST().mins;
-            return m >= phToMins(p.from) && m <= phToMins(p.to);
+            return t.mins >= phToMins(p.from) && t.mins <= phToMins(p.to);
+        }
+        function phPermOver(p) {
+            if (!p) return false;
+            const t = phIST();
+            if (p.mode === 'days') return t.date > p.toDate;
+            return p.date === t.date && !!p.to && t.mins > phToMins(p.to);
+        }
+        // 12-hour time picker (hour, minute, AM/PM) that reads back as "HH:MM".
+        function phTimePick(id, hm) {
+            const m = phToMins(hm), H = Math.floor(m / 60), M = Math.round((m % 60) / 5) * 5 % 60;
+            const h12 = ((H + 11) % 12) + 1, ap = H < 12 ? 'AM' : 'PM';
+            const sel = 'px-1.5 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold bg-white';
+            return `<div class="flex gap-1 mt-1">
+                <select id="${id}H" class="${sel} flex-1">${Array.from({ length: 12 }, (_, i) => i + 1).map(x => `<option ${x === h12 ? 'selected' : ''}>${x}</option>`).join('')}</select>
+                <select id="${id}M" class="${sel} flex-1">${Array.from({ length: 12 }, (_, i) => i * 5).map(x => `<option value="${x}" ${x === M ? 'selected' : ''}>${String(x).padStart(2, '0')}</option>`).join('')}</select>
+                <select id="${id}A" class="${sel} flex-1"><option ${ap === 'AM' ? 'selected' : ''}>AM</option><option ${ap === 'PM' ? 'selected' : ''}>PM</option></select></div>`;
+        }
+        function phTimeRead(id) {
+            const g = s => (document.getElementById(id + s) || {}).value;
+            const hh = parseInt(g('H'), 10), mm = parseInt(g('M'), 10), ap = g('A');
+            if (!hh || isNaN(mm) || !ap) return '';
+            return phHM(((hh % 12) + (ap === 'PM' ? 12 : 0)) * 60 + mm);
         }
 
         // What a slot is right now. Bans end by themselves after their last day; permissions after their day.
@@ -12305,9 +12340,10 @@
             const today = phIST().date;
             if (!s || !s.adm) return { kind: 'empty', banned: false, perm: null, permLive: null, overdue: false };
             const banned = phBanActive(s.ban);
-            const perm = (s.perm && s.perm.date === today) ? s.perm : null;
+            let perm = phPermCurrent(s.perm);
+            if (perm && perm.mode === 'days' && today > perm.toDate && s.st !== 'out') perm = null;
             const permLive = phPermLive(perm) ? perm : null;
-            const overdue = s.st === 'out' && !!perm && !!perm.to && !phInWindow() && phIST().mins > phToMins(perm.to);
+            const overdue = s.st === 'out' && !!perm && !phInWindow() && phPermOver(perm);
             return { kind: banned ? 'banned' : (s.st === 'out' ? 'out' : 'in'), banned, out: s.st === 'out', perm, permLive, overdue };
         }
 
@@ -12448,11 +12484,19 @@
                 if (!inWin) {
                     const perm = phPermLive(s.perm) ? s.perm : null;
                     if (!perm && !reason) return 'Outside 3:30-5:15 PM a reason and the allowed time are needed.';
-                    if (reason) {
+                    if (reason && reason.mode === 'days') {
+                        const d = /^\d{4}-\d\d-\d\d$/;
+                        if (!d.test(reason.fromDate || '') || !d.test(reason.toDate || '')) return 'Enter the allowed days (from and to).';
+                        if (reason.toDate < reason.fromDate) return '"To" date must be on or after "From" date.';
+                        if (reason.fromDate > now.date) return 'The phone is given now, so "From" must be today or earlier.';
+                        if (reason.toDate < now.date) return 'The allowed days are already over. Check the "To" date.';
+                        if (reason.toDate > phAddDays(now.date, 90)) return 'At most 90 days.';
+                        s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'days', fromDate: reason.fromDate, toDate: reason.toDate, date: now.date, at: now.iso, byName: who.name };
+                    } else if (reason) {
                         if (!/^\d\d:\d\d$/.test(reason.from || '') || !/^\d\d:\d\d$/.test(reason.to || '')) return 'Enter the allowed time (from and to).';
                         if (phToMins(reason.to) <= phToMins(reason.from)) return '"To" time must be after "From" time.';
                         if (phToMins(reason.to) < now.mins) return 'The allowed time is already over. Check the "To" time.';
-                        s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), from: reason.from, to: reason.to, date: now.date, at: now.iso, byName: who.name };
+                        s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'time', from: reason.from, to: reason.to, date: now.date, at: now.iso, byName: who.name };
                     }
                     const p = s.perm;
                     detail = `Reason: ${p.type}${p.note ? ' - ' + p.note : ''}${phPermSpan(p) ? ', allowed ' + phPermSpan(p) : ''}`;
@@ -12567,6 +12611,7 @@
                 phAllCodes().forEach(c => {
                     const s = slots[c];
                     if (!s || !s.adm || s.st !== 'out') return;
+                    if (phPermLive(s.perm)) return;   // still allowed out (e.g. a permission for days)
                     if (empty.includes(c)) { missing.push(c); return; }
                     s.st = 'in'; phStamp(s, now, who); n++;
                 });
@@ -12626,13 +12671,13 @@
             const v = phView(s);
             const st = PH_STYLE[v.kind];
             const rc = window.phRC;
-            const rcOut = rc && v.out;
+            const rcOut = rc && v.out && !v.permLive;
             const rcMarked = rc && rc.empty[code];
             let extra = '';
             if (v.banned && v.out) extra = '<div class="text-[10px] font-black text-rose-700">OUT - collect!</div>';
             else if (v.banned) extra = `<div class="text-[10px] font-bold text-rose-700 truncate">${phEsc(s.ban.untilAt ? 'to ' + phFmtTime(s.ban.untilAt).split(', ').pop() : 'to ' + phFmtDate(s.ban.until))}</div>`;
-            else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phFmtClock(v.perm.to))})</div>`;
-            else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${v.perm.to ? ' · till ' + phEsc(phFmtClock(v.perm.to)) : ''}</div>`;
+            else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phPermTill(v.perm))})</div>`;
+            else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${phPermTill(v.perm) ? ' · till ' + phEsc(phPermTill(v.perm)) : ''}</div>`;
             const ring = rc ? (rcMarked ? 'ring-4 ring-rose-500 border-rose-500 bg-rose-100' : (rcOut ? 'ring-2 ring-amber-400' : 'opacity-40')) : '';
             const click = rc ? (rcOut ? `window.phRCToggle('${code}')` : '') : `window.phOpenSlot('${code}')`;
             return `<button type="button" ${click ? `onclick="${click}"` : 'disabled'} data-slot="${code}" class="ph-card text-left rounded-xl border-2 p-2 min-h-[78px] flex flex-col gap-1 ${st.card} ${ring} active:scale-95 transition">
@@ -12848,6 +12893,7 @@
         const phBtn = (label, onclick, cls) => `<button type="button" onclick="${onclick}" class="w-full py-3 rounded-xl font-black text-sm ${cls}">${label}</button>`;
 
         window.phOpenSlot = function(code) {
+            window._phPermMode = 'time';
             const s = ((window.phBoard && window.phBoard.slots) || {})[code];
             const v = phView(s);
             if (v.kind === 'empty') {
@@ -12863,7 +12909,7 @@
             const today = phIST().date;
             const inWin = phInWindow();
             const banBox = v.banned ? `<div class="rounded-2xl bg-rose-600 text-white p-4 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">BANNED - DO NOT GIVE</div><div class="text-sm font-bold">${phEsc(phBanText(s.ban))} (by ${phEsc(s.ban.byName || '')})</div>${v.out ? '<div class="mt-2 bg-white text-rose-700 rounded-lg py-1 font-black text-sm">This phone is OUT - collect it</div>' : ''}</div>` : '';
-            const permBox = v.perm ? `<div class="rounded-xl ${v.overdue ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission today:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${v.overdue ? ' - OVERDUE, collect the phone' : ''}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div></div>` : '';
+            const permBox = v.perm ? `<div class="rounded-xl ${v.overdue ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${v.overdue ? ' - OVERDUE, collect the phone' : ''}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div></div>` : '';
             let main = '';
             if (v.out) main = phBtn('<i class="fas fa-box mr-1"></i> Mark In (returned)', `window.phMark('${code}','in')`, 'bg-emerald-600 text-white');
             else if (v.banned) main = `<button type="button" disabled class="w-full py-3 rounded-xl font-black text-sm bg-slate-200 text-slate-400"><i class="fas fa-ban mr-1"></i> Cannot give - banned</button>`;
@@ -12872,12 +12918,17 @@
                     <div class="text-sm font-black text-amber-900"><i class="fas fa-clock mr-1"></i>Outside phone time - choose the reason</div>
                     <div class="grid grid-cols-2 gap-2">${PH_REASONS.map(r => `<button type="button" onclick="window.phPickReason(this,'${r}')" class="ph-reason py-2.5 rounded-lg border-2 border-amber-300 bg-white text-sm font-bold text-amber-900">${r}</button>`).join('')}</div>
                     <input id="phReasonNote" maxlength="120" placeholder="Note (who called, exam name...) - needed for Urgent" class="w-full px-3 py-2.5 rounded-lg border-2 border-amber-200 text-sm">
-                    <div class="grid grid-cols-2 gap-2">
-                        <label class="text-[11px] font-black text-amber-900 uppercase">Allowed from<input id="phPermFrom" type="time" value="${phHM(phIST().mins)}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label>
-                        <label class="text-[11px] font-black text-amber-900 uppercase">To<input id="phPermTo" type="time" value="${phHM(Math.min(phIST().mins + 30, 23 * 60 + 59))}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label>
-                    </div>
+                    <div class="grid grid-cols-2 gap-1 bg-white rounded-lg p-1 border-2 border-amber-200">
+                        <button type="button" id="phModeTime" onclick="window.phPermMode('time')" class="py-2 rounded-md text-sm font-black bg-amber-500 text-white">Hours (today)</button>
+                        <button type="button" id="phModeDays" onclick="window.phPermMode('days')" class="py-2 rounded-md text-sm font-black text-amber-900">Days</button></div>
+                    <div id="phPermTimeBox" class="space-y-2">
+                        <div class="text-[11px] font-black text-amber-900 uppercase">Allowed from${phTimePick('phPermFrom', phHM(phIST().mins))}</div>
+                        <div class="text-[11px] font-black text-amber-900 uppercase">To${phTimePick('phPermTo', phHM(Math.min(phIST().mins + 30, 23 * 60 + 55)))}</div></div>
+                    <div id="phPermDaysBox" class="grid grid-cols-2 gap-2 hidden">
+                        <label class="text-[11px] font-black text-amber-900 uppercase">From date<input id="phPermFromDate" type="date" value="${phIST().date}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label>
+                        <label class="text-[11px] font-black text-amber-900 uppercase">To date<input id="phPermToDate" type="date" value="${phAddDays(phIST().date, 1)}" min="${phIST().date}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label></div>
                     ${phBtn('<i class="fas fa-hand-holding mr-1"></i> Give with this reason', `window.phGiveWithReason('${code}')`, 'bg-amber-500 text-white')}
-                    <p class="text-[11px] text-amber-800">The reason and the allowed time are shown to staff, in the log and to the student/parent. After the "To" time the slot shows OVERDUE until the phone is marked In.</p></div>`;
+                    <p class="text-[11px] text-amber-800">The reason and the allowed time are shown to staff, in the log and to the student/parent. After the "To" time (or after the last day) the slot shows OVERDUE until the phone is marked In.</p></div>`;
             const otherFree = phAllCodes().filter(c => !(window.phBoard.slots[c] && window.phBoard.slots[c].adm));
             phModal(`Slot ${code}`, `
                 <div class="flex items-center gap-3"><div class="w-14 h-14 rounded-2xl bg-[#022c22] text-white flex items-center justify-center font-black text-lg">${code}</div>
@@ -12913,12 +12964,31 @@
             const note = (document.getElementById('phReasonNote') || {}).value || '';
             if (!type) { window.showToast('Choose the reason first.', 'error'); return; }
             if (type === 'Urgent' && !note.trim()) { window.showToast('Write a short note for Urgent.', 'error'); return; }
-            const from = (document.getElementById('phPermFrom') || {}).value || '';
-            const to = (document.getElementById('phPermTo') || {}).value || '';
+            if (window._phPermMode === 'days') {
+                const fromDate = (document.getElementById('phPermFromDate') || {}).value || '';
+                const toDate = (document.getElementById('phPermToDate') || {}).value || '';
+                if (!fromDate || !toDate) { window.showToast('Enter the allowed days (from and to).', 'error'); return; }
+                if (toDate < fromDate) { window.showToast('"To" date must be on or after "From" date.', 'error'); return; }
+                window._phReason = null;
+                return window.phMark(code, 'out', { type, note: note.trim(), mode: 'days', fromDate, toDate });
+            }
+            const from = phTimeRead('phPermFrom');
+            const to = phTimeRead('phPermTo');
             if (!from || !to) { window.showToast('Enter the allowed time (from and to).', 'error'); return; }
             if (to <= from) { window.showToast('"To" time must be after "From" time.', 'error'); return; }
             window._phReason = null;
-            return window.phMark(code, 'out', { type, note: note.trim(), from, to });
+            return window.phMark(code, 'out', { type, note: note.trim(), mode: 'time', from, to });
+        };
+        window._phPermMode = 'time';
+        window.phPermMode = function(m) {
+            window._phPermMode = m;
+            const on = 'bg-amber-500 text-white', off = 'text-amber-900';
+            const t = document.getElementById('phModeTime'), d = document.getElementById('phModeDays');
+            if (t) t.className = 'py-2 rounded-md text-sm font-black ' + (m === 'time' ? on : off);
+            if (d) d.className = 'py-2 rounded-md text-sm font-black ' + (m === 'days' ? on : off);
+            const tb = document.getElementById('phPermTimeBox'), db2 = document.getElementById('phPermDaysBox');
+            if (tb) tb.classList.toggle('hidden', m !== 'time');
+            if (db2) db2.classList.toggle('hidden', m !== 'days');
         };
 
         window.phOpenGiveAll = function() {
@@ -13067,7 +13137,8 @@
             if (!m || !m.slot) return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-mobile-alt text-4xl text-slate-300"></i><p class="font-black text-slate-700 mt-3">No phone slot</p><p class="text-sm text-slate-500 mt-1">No phone slot is recorded for this student.</p></div>`;
             const today = phIST().date;
             const banned = phBanActive(m.ban);
-            const perm = (m.perm && m.perm.date === today) ? m.perm : null;
+            let perm = phPermCurrent(m.perm);
+            if (perm && perm.mode === 'days' && today > perm.toDate && m.st !== 'out') perm = null;
             const out = m.st === 'out';
             return `<div class="space-y-4">
                 <div class="bg-[#022c22] text-white rounded-2xl p-6 text-center shadow">
@@ -13079,7 +13150,7 @@
                     <div class="text-xs font-black text-slate-500 uppercase">Phone status - last recorded by staff</div>
                     <div class="mt-2 flex items-center gap-3"><span class="text-lg font-black px-3 py-1 rounded-lg ${out ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white'}">${out ? 'Out (with student)' : 'In (in the box)'}</span></div>
                     <div class="text-sm text-slate-600 mt-2">Recorded ${phEsc(phFmtTime(m.at))}${m.byName ? ' by ' + phEsc(m.byName) : ''}</div>
-                    ${perm ? `<div class="mt-3 rounded-xl bg-amber-50 border border-amber-300 p-3 text-sm"><b>Given outside phone time today</b><br>Reason: ${phEsc(perm.type)}${perm.note ? ' - ' + phEsc(perm.note) : ''}${phPermSpan(perm) ? `<div class="font-black text-amber-900 mt-1"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(perm))}</div>` : ''}<div class="text-xs text-slate-500">${phEsc(phFmtTime(perm.at))}${perm.byName ? ' by ' + phEsc(perm.byName) : ''}</div></div>` : ''}
+                    ${perm ? `<div class="mt-3 rounded-xl bg-amber-50 border border-amber-300 p-3 text-sm"><b>Given outside phone time</b><br>Reason: ${phEsc(perm.type)}${perm.note ? ' - ' + phEsc(perm.note) : ''}${phPermSpan(perm) ? `<div class="font-black text-amber-900 mt-1"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(perm))}</div>` : ''}<div class="text-xs text-slate-500">${phEsc(phFmtTime(perm.at))}${perm.byName ? ' by ' + phEsc(perm.byName) : ''}</div></div>` : ''}
                     <p class="text-[11px] text-slate-400 mt-3">This is not live tracking. It shows what staff last recorded. Phone time is 3:30 - 5:15 PM.</p>
                 </div></div>`;
         }
