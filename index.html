@@ -12253,7 +12253,7 @@
         window.phBox = 'A';
         window.phSearch = '';
         window.phRC = null;                 // return check in progress: { empty: {A1: true} }
-        let phUnsubBoard = null, phUnsubConfig = null, phBusy = false;
+        let phUnsubBoard = null, phUnsubConfig = null;
 
         const phEsc = v => window.escHTML(v == null ? '' : String(v));
         const phAllCodes = () => PH_BOXES.flatMap(b => Array.from({ length: PH_SLOTS }, (_, i) => b + (i + 1)));
@@ -12374,7 +12374,9 @@
         function phStartBoard() {
             if (phUnsubBoard) return;
             phUnsubBoard = onSnapshot(phBoardRef, snap => {
-                window.phBoard = snap.exists() ? snap.data() : { slots: {}, ver: 0, last: null };
+                window.phBoardServer = snap.exists() ? snap.data() : { slots: {}, ver: 0, last: null };
+                if (phPending) return;      // our own changes are still being saved; the screen already shows them
+                window.phBoard = window.phBoardServer;
                 if (window.currentTab === 'phones' && !document.getElementById('phModal')) window.renderApp();
                 else if (window.currentTab === 'phones') phRefreshGridOnly();
             }, err => {
@@ -12396,12 +12398,59 @@
         // ---------- the one way to change anything ----------
         // mutate(slots, now) changes the copy of slots and returns { label, detail } (or a string error).
         // Runs as a transaction: if another teacher changed the board meanwhile it is re-run on top of it.
+        // Every change shows on screen at once (and a wrong action is refused at once), then is saved
+        // in the background, in order. If a save fails, the screen goes back to what is saved.
+        let phQueue = Promise.resolve(), phPending = 0;
+        window.phBoardServer = null;
+        function phSavingSign() {
+            let el = document.getElementById('phSaving');
+            if (!phPending) { if (el) el.remove(); return; }
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'phSaving';
+                el.style.cssText = 'position:fixed;top:10px;right:10px;z-index:90;background:#0f172a;color:#fff;border-radius:999px;padding:5px 12px;font:600 12px system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.2);pointer-events:none';
+                document.body.appendChild(el);
+            }
+            el.innerHTML = `<i class="fas fa-circle-notch fa-spin" style="margin-right:6px"></i>Saving${phPending > 1 ? ' (' + phPending + ')' : ''}...`;
+        }
+        function phRedraw() {
+            if (window.currentTab !== 'phones') return;
+            if (document.getElementById('phModal')) phRefreshGridOnly(); else window.renderApp();
+        }
         async function phChange(action, mutate, opts) {
             opts = opts || {};
-            if (phBusy) return { ok: false, msg: 'Please wait, the last action is still saving.' };
             if (!window.phCanManage()) return { ok: false, msg: 'You are not allowed to manage phones.' };
-            phBusy = true;
             const who = { uid: window.authUid || '', name: (window.currentUser && window.currentUser.name) || (window.authRole && window.authRole.name) || 'Staff' };
+            if (window.phBoard) {
+                const local = JSON.parse(JSON.stringify(window.phBoard));
+                local.slots = local.slots || {};
+                const lists = { none: local.none || {}, keep: local.keep || {} };
+                const out = mutate(local.slots, phIST(), JSON.parse(JSON.stringify(window.phBoard)), who, lists);
+                if (typeof out === 'string') return { ok: false, msg: out };
+                Object.keys(local.slots).forEach(c => { if (!local.slots[c]) delete local.slots[c]; });
+                ['none', 'keep'].forEach(k => Object.keys(lists[k]).forEach(a => { if (!lists[k][a]) delete lists[k][a]; }));
+                local.none = lists.none; local.keep = lists.keep;
+                if (!opts.isUndo) local.last = { ver: -1, action, label: out.label + ' (saving...)', byName: who.name, at: phIST().iso, before: {} };
+                window.phBoard = local;
+                phPending++;
+                phSavingSign();
+                if (opts.onLocal) opts.onLocal(out);
+                if (!opts.keepModal) window.phCloseModal();
+                phRedraw();
+            } else {
+                phPending++;
+                phSavingSign();
+            }
+            const job = phQueue.then(() => phSave(action, mutate, opts, who));
+            phQueue = job.catch(() => {});
+            const r = await job;
+            phPending--;
+            phSavingSign();
+            if (!r.ok && window.phBoardServer) { window.phBoard = JSON.parse(JSON.stringify(window.phBoardServer)); phRedraw(); }
+            else if (!phPending && window.phBoardServer) { window.phBoard = window.phBoardServer; phRedraw(); }
+            return r;
+        }
+        async function phSave(action, mutate, opts, who) {
             try {
                 const res = await runTransaction(firestore, async tx => {
                     const snap = await tx.get(phBoardRef);
@@ -12457,8 +12506,6 @@
                 console.error('KKHM ERP: phone change failed', e);
                 const denied = e && (e.code === 'permission-denied' || /permission/i.test(e.message || ''));
                 return { ok: false, msg: denied ? 'Not saved: permission denied. Ask the admin to publish the new Firestore rules / add you as a phone manager.' : 'Not saved: check the internet connection and try again.' };
-            } finally {
-                phBusy = false;
             }
         }
         function phToast(r) { if (r && r.msg) window.showToast(r.msg, r.ok ? 'success' : 'error'); }
@@ -12483,7 +12530,6 @@
                 return { label: `${code} ${phName(s)}: permission withdrawn (${s.perm.type}, was ${phPermSpan(s.perm)})${s.st === 'out' ? ' - phone to be returned' : ''}` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12519,7 +12565,6 @@
                 return { label: `${code} ${phName(s)}: special permission - ${p.type}${p.note ? ' - ' + p.note : ''}, allowed ${phPermSpan(p)}` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12552,7 +12597,6 @@
                 return { label: `${code} ${phName(s)}: given (Out)${detail ? ' - ' + detail : ''}`, detail };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12602,7 +12646,6 @@
                 return { label: `${code} ${phName(s)}: banned for ${phBanLen(amount, unit)} (${phBanText(s.ban)})${reason ? ' - ' + reason : ''}` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12620,7 +12663,6 @@
                 return { label: `${code} assigned to ${std.name} (${std.admNo})` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12635,7 +12677,6 @@
                 return { label: `${phName(s)} moved from ${code} to ${to}` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12648,7 +12689,6 @@
                 return { label: `${code} cleared (was ${phName(s)})` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12667,7 +12707,6 @@
                 return { label: `Give to all: ${n} phone${n === 1 ? '' : 's'} Out${skipped ? `, ${skipped} banned kept in` : ''}`, none: 'All phones are already Out.', count: n };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
 
@@ -12683,7 +12722,7 @@
                     s.st = 'in'; phStamp(s, now, who); n++;
                 });
                 return { label: `Return check: ${n} returned, ${missing.length} not returned${missing.length ? ' (' + missing.join(', ') + ')' : ''}`, missing, none: 'No Out phones to check.' };
-            }, { allowEmpty: true });
+            }, { allowEmpty: true, onLocal: () => { window.phRC = null; } });
             if (!r.ok) { phToast(r); return r; }
             window.phRC = null;
             const missing = (r.result && r.result.missing) || [];
@@ -12826,6 +12865,7 @@
                         <button type="button" ${last && !rc ? '' : 'disabled'} onclick="window.phUndo()" class="py-3 rounded-xl font-bold text-sm ${last && !rc ? 'bg-white/15 text-white' : 'bg-white/5 text-white/30'}"><i class="fas fa-undo mr-1"></i> Undo</button>
                         <button type="button" onclick="window.phOpenLog()" class="py-3 rounded-xl font-bold text-sm bg-white/15 text-white"><i class="fas fa-list mr-1"></i> Log</button>
                         <button type="button" ${rc || sel ? 'disabled' : ''} onclick="window.phSelStart()" class="col-span-2 sm:col-span-2 py-2.5 rounded-xl font-bold text-sm ${rc || sel ? 'bg-white/5 text-white/30' : 'bg-sky-500 text-white'}"><i class="fas fa-check-double mr-1"></i> Select a group (ban / mark In)</button>
+                        <button type="button" onclick="window.phOpenNotice()" class="col-span-2 sm:col-span-4 py-2.5 rounded-xl font-bold text-sm bg-rose-500/90 text-white"><i class="fas fa-bullhorn mr-1"></i> Notice: phones not returned (print / copy)</button>
                         <button type="button" onclick="window.phPrintList()" class="col-span-2 sm:col-span-2 py-2.5 rounded-xl font-bold text-sm bg-white/10 text-white border border-white/20"><i class="fas fa-print mr-1"></i> Download / print slot list (PDF)</button>
                     </div>
                     ${last ? `<p class="text-[11px] text-emerald-200 mt-2 truncate">Last: ${phEsc(last.label)} - ${phEsc(last.byName)}, ${phEsc(phFmtTime(last.at))}</p>` : ''}
@@ -12946,7 +12986,6 @@
                     : `${std.name} (${a}) marked: no phone` };
             });
             phToast(r);
-            if (r.ok) window.phCloseModal();
             return r;
         };
         window.phListRemove = async function(kind, adm) {
@@ -13015,7 +13054,9 @@
         window.phListHTML = phListHTML;
         window.phPrintList = function() {
             if (!window.phBoard) { window.showToast('Phone data is still loading.', 'error'); return; }
-            const html = phListHTML();
+            phPrintHTML(phListHTML());
+        };
+        function phPrintHTML(html) {
             const w = window.open('', '_blank');
             if (w && w.document) {
                 w.document.open(); w.document.write(html); w.document.close();
@@ -13073,9 +13114,8 @@
                 if (!done.length) return 'None of the selected slots has a student.';
                 const out = done.filter(c => slots[c].st === 'out');
                 return { label: `Group ban (${done.length}): ${done.join(', ')} for ${phBanLen(amount, unit)} - ${reason}${out.length ? ` (${out.join(', ')} still Out - collect)` : ''}` };
-            });
+            }, { onLocal: () => { window.phSel = null; } });
             phToast(r);
-            if (r.ok) { window.phSel = null; window.phCloseModal(); window.renderApp(); }
             return r;
         };
         window.phOpenGroupOut = function() {
@@ -13118,9 +13158,8 @@
                 if (!done.length) return 'None of the selected phones can be given (banned or already Out).';
                 const p = reason ? slots[done[0]].perm : null;
                 return { label: `Group Out (${done.length}): ${done.join(', ')} given${p ? ` - Reason: ${p.type}${p.note ? ' - ' + p.note : ''}, allowed ${phPermSpan(p)}` : ''}${skipped.length ? ` (skipped ${skipped.join(', ')})` : ''}` };
-            });
+            }, { onLocal: () => { window.phSel = null; } });
             phToast(r);
-            if (r.ok) { window.phSel = null; window.phCloseModal(); window.renderApp(); }
             return r;
         };
         window.phGroupInAsk = function() {
@@ -13137,9 +13176,8 @@
                 codes.forEach(c => { const s = slots[c]; if (!s || !s.adm || s.st !== 'out') return; s.st = 'in'; phStamp(s, now, who); done.push(c); });
                 if (!done.length) return 'None of the selected phones is Out.';
                 return { label: `Group In (${done.length}): ${done.join(', ')} returned` };
-            });
+            }, { onLocal: () => { window.phSel = null; } });
             phToast(r);
-            if (r.ok) { window.phSel = null; window.renderApp(); }
             return r;
         };
 
@@ -13170,6 +13208,81 @@
                     <span class="block text-[11px] text-slate-500 truncate">${phEsc(s.adm)}${st.class ? ' · ' + phEsc(String(st.class).replace(' CS + Wafy', '')) : ''}${extra ? ' · ' + phEsc(extra) : ''}</span></span>${chip}</button>`;
             }).join('');
             phModal(`${titles[kind]} (${codes.length})`, `${rows ? `<div class="divide-y border rounded-xl">${rows}</div><p class="text-[11px] text-slate-400">Tap a row to open that slot.</p>` : '<p class="text-sm text-slate-400 text-center py-6">Nobody.</p>'}`, kind === 'banned' ? 'danger' : '');
+        };
+
+        // ---------- notice-board list of phones not returned ----------
+        // Phones still Out; optionally leaving out students whose special permission is still running.
+        function phNotReturned(excludePerm) {
+            const slots = (window.phBoard && window.phBoard.slots) || {};
+            return phAllCodes().filter(c => {
+                const s = slots[c];
+                if (!s || !s.adm || s.st !== 'out') return false;
+                return !(excludePerm && phPermLive(s.perm));
+            }).map(c => {
+                const s = slots[c], st = phStudent(s.adm) || {};
+                return { slot: c, cic: String(s.adm), name: st.name || s.name || '', cls: String(st.class || s.cls || '').replace(' CS + Wafy', '') };
+            }).sort((a, b) => a.cls.localeCompare(b.cls) || a.name.localeCompare(b.name));
+        }
+        function phNoticeHTML(rows) {
+            const now = phIST();
+            const when = `${phFmtDate(now.date)}, ${phFmtTime(now.iso).split(', ').pop()}`;
+            const trs = rows.map((r, i) => `<tr><td class="n">${i + 1}</td><td>${phEsc(r.cic)}</td><td class="nm">${phEsc(r.name)}</td><td>${phEsc(r.cls)}</td></tr>`).join('');
+            return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Phones not returned ${phFmtDate(now.date)}</title><style>
+                @page { size: A4; margin: 16mm; } body { font-family: Arial, sans-serif; color: #111; margin: 0; }
+                .hd { text-align: center; border-bottom: 3px solid #064e3b; padding-bottom: 8px; }
+                .col { font-weight: 800; font-size: 18pt; color: #064e3b; } .addr { font-size: 10pt; color: #555; }
+                h1 { text-align: center; font-size: 22pt; margin: 18px 0 4px; letter-spacing: .5px; } .when { text-align: center; font-size: 11pt; color: #444; margin-bottom: 14px; }
+                table { width: 100%; border-collapse: collapse; } th, td { border: 1px solid #777; padding: 7px 9px; font-size: 13pt; text-align: left; }
+                th { background: #e6f2ee; -webkit-print-color-adjust: exact; print-color-adjust: exact; } td.n { width: 12mm; text-align: center; } td.nm { font-weight: 700; }
+                .msg { margin-top: 16px; font-size: 12.5pt; font-weight: 700; } .none { text-align: center; font-size: 14pt; margin-top: 30px; }
+                .sign { margin-top: 40px; display: flex; justify-content: flex-end; font-size: 11pt; } .sign div { text-align: center; border-top: 1px solid #333; padding-top: 4px; width: 60mm; }
+            </style></head><body>
+                <div class="hd"><div class="col">KKHM ISLAMIC &amp; ARTS COLLEGE</div><div class="addr">Markaz Campus, Athavanad</div></div>
+                <h1>MOBILE PHONES NOT RETURNED</h1><div class="when">${phEsc(when)}</div>
+                ${rows.length ? `<table><thead><tr><th>No.</th><th>CIC No.</th><th>Name</th><th>Class</th></tr></thead><tbody>${trs}</tbody></table>
+                <p class="msg">The students listed above must return their mobile phone to the office immediately.</p>` : '<p class="none">All phones have been returned.</p>'}
+                <div class="sign"><div>Office / Principal</div></div></body></html>`;
+        }
+        function phNoticeText(rows) {
+            const now = phIST();
+            const head = `KKHM ISLAMIC & ARTS COLLEGE\nMobile phones not returned - ${phFmtDate(now.date)}, ${phFmtTime(now.iso).split(', ').pop()}\n`;
+            if (!rows.length) return head + '\nAll phones have been returned.';
+            return head + '\n' + rows.map((r, i) => `${i + 1}. ${r.cic} - ${r.name} - ${r.cls}`).join('\n') + '\n\nPlease return the phones to the office immediately.';
+        }
+        const phNoticeExcl = () => { const el = document.getElementById('phNoticeExcl'); return el ? el.checked : true; };
+        function phNoticePreview() {
+            const rows = phNotReturned(phNoticeExcl());
+            const all = phNotReturned(false).length;
+            const box = document.getElementById('phNoticeList');
+            if (box) box.innerHTML = rows.length
+                ? `<div class="divide-y border rounded-xl">${rows.map((r, i) => `<div class="px-3 py-2 flex gap-2 text-sm"><span class="w-6 text-slate-400">${i + 1}</span><span class="w-14 font-mono">${phEsc(r.cic)}</span><span class="flex-1 font-bold truncate">${phEsc(r.name)}</span><span class="text-slate-500">${phEsc(r.cls)}</span></div>`).join('')}</div>`
+                : '<p class="text-sm text-emerald-700 font-bold text-center py-4">No phones to list.</p>';
+            const c = document.getElementById('phNoticeCount');
+            if (c) c.textContent = `${rows.length} on the notice` + (all !== rows.length ? ` (${all - rows.length} with special permission left out)` : '');
+        }
+        window.phNoticePreview = phNoticePreview;
+        window.phOpenNotice = function() {
+            if (!window.phBoard) { window.showToast('Phone data is still loading.', 'error'); return; }
+            const withPerm = phNotReturned(false).length - phNotReturned(true).length;
+            phModal('Notice: phones not returned', `
+                <p class="text-sm text-slate-600">All phones that are still Out, with CIC No., name and class - for the notice board.</p>
+                <label class="flex items-center gap-2 text-sm font-bold text-slate-700"><input id="phNoticeExcl" type="checkbox" class="w-5 h-5" checked onchange="window.phNoticePreview()"> Leave out students with a special permission${withPerm ? ` (${withPerm})` : ''}</label>
+                <div id="phNoticeCount" class="text-xs font-black text-slate-500"></div>
+                <div id="phNoticeList" class="max-h-64 overflow-y-auto"></div>
+                <div class="grid grid-cols-2 gap-2">
+                    ${phBtn('<i class="fas fa-print mr-1"></i> Print / PDF', 'window.phNoticePrint()', 'bg-[#022c22] text-white')}
+                    ${phBtn('<i class="fas fa-copy mr-1"></i> Copy list', 'window.phNoticeCopy()', 'bg-slate-200 text-slate-800')}</div>`);
+            phNoticePreview();
+        };
+        window.phNoticePrint = function() { phPrintHTML(phNoticeHTML(phNotReturned(phNoticeExcl()))); };
+        window.phNoticeCopy = async function() {
+            const text = phNoticeText(phNotReturned(phNoticeExcl()));
+            try { await navigator.clipboard.writeText(text); window.showToast('List copied. Paste it in WhatsApp or anywhere.', 'success'); }
+            catch (e) {
+                const ta = document.createElement('textarea'); ta.value = text; ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta); ta.select();
+                try { document.execCommand('copy'); window.showToast('List copied.', 'success'); } catch (e2) { window.showToast('Could not copy - use Print instead.', 'error'); }
+                ta.remove();
+            }
         };
 
         // ---------- modal ----------
@@ -13339,7 +13452,7 @@
                 return `<div class="flex items-center gap-2 px-3 py-2.5"><span class="font-black text-rose-700 w-10">${c}</span><span class="flex-1 min-w-0"><span class="block font-bold text-sm text-slate-800 truncate">${phEsc(std.name || phName(s))}</span><span class="text-xs text-slate-500">${phEsc(s.adm)}${std.class ? ' · ' + phEsc(std.class) : ''}</span></span>
                     ${ph.length === 10 ? `<a href="https://wa.me/91${ph}?text=${encodeURIComponent(msg)}" target="_blank" rel="noopener noreferrer" class="bg-[#25D366] text-white px-3 py-2 rounded-lg text-xs font-black"><i class="fab fa-whatsapp mr-1"></i>Parent</a>` : '<span class="text-[11px] text-slate-400">no phone no.</span>'}</div>`;
             }).join('');
-            phModal(`Not returned: ${codes.length}`, `<div class="divide-y border-2 border-rose-200 rounded-xl">${rows}</div><p class="text-xs text-slate-500">These stay Out. Mark them In from the slot when the phone comes back.</p>`, 'danger');
+            phModal(`Not returned: ${codes.length}`, `<div class="divide-y border-2 border-rose-200 rounded-xl">${rows}</div><p class="text-xs text-slate-500">These stay Out. Mark them In from the slot when the phone comes back.</p>${phBtn('<i class="fas fa-bullhorn mr-1"></i> Notice for the notice board', 'window.phOpenNotice()', 'bg-[#022c22] text-white')}`, 'danger');
         }
 
         window.phOpenLog = async function() {
