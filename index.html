@@ -13199,25 +13199,55 @@
             return phCoreRenderApp.apply(this, arguments);
         };
         const phCoreLogout = window.logout;
-        window.logout = function() { try { phStopListening(); window.phMine = undefined; } catch (e) {} return phCoreLogout.apply(this, arguments); };
+        window.logout = function() { try { phStopListening(); phMineStop(); window.phMine = undefined; } catch (e) {} return phCoreLogout.apply(this, arguments); };
 
         // ---------- student / parent: own record only ----------
         window.phMine = undefined;   // undefined = not loaded, null = no record
-        window.phLoadMine = async function() {
+        // Live: the student's own record is listened to, so any change by staff shows at once.
+        let phMineUnsub = null, phMineAdm = null;
+        function phMineStop() { if (phMineUnsub) { phMineUnsub(); phMineUnsub = null; } phMineAdm = null; }
+        // Update only the slot line and the Phone tab in place: nothing else on the page is redrawn.
+        function phMineRerender() {
+            if (window.currentTab !== 'parent_portal') return;
+            const b = document.getElementById('phMineBanner');
+            if (b) b.outerHTML = phMineBanner();
+            const box = document.getElementById('phMineBox');
+            if (box && window.parentTab === 'phone') box.innerHTML = phMineHTML();
+        }
+        window.phLoadMine = function() {
             const adm = window.authRole && window.authRole.admNo;
             if (!adm) { window.phMine = null; return; }
-            try {
-                const snap = await getDoc(doc(firestore, 'phone_status', String(adm)));
+            if (phMineUnsub && phMineAdm === String(adm)) return;
+            phMineStop();
+            phMineAdm = String(adm);
+            phMineUnsub = onSnapshot(doc(firestore, 'phone_status', phMineAdm), snap => {
                 window.phMine = snap.exists() ? snap.data() : null;
-            } catch (e) {
-                console.warn('KKHM ERP: own phone record', e);
-                window.phMine = null;
-            }
-            if (window.currentTab === 'parent_portal' && window.parentTab === 'phone') window.renderApp();
+                phMineRerender();
+            }, err => {
+                console.warn('KKHM ERP: own phone record', err);
+                window.phMine = { error: (err && err.code) || 'error' };
+                phMineUnsub = null;
+                phMineRerender();
+            });
         };
+        // Short line at the top of the student / parent page (always visible after login).
+        function phMineBanner() {
+            const m = window.phMine;
+            const wrap = (inner, cls) => `<button type="button" id="phMineBanner" onclick="window.setParentTab('phone')" class="w-full text-left flex items-center gap-3 px-4 py-3 border-b ${cls}"><i class="fas fa-mobile-alt text-xl"></i><div class="flex-1 min-w-0">${inner}</div><i class="fas fa-chevron-right opacity-60"></i></button>`;
+            if (m === undefined) return wrap('<div class="text-sm font-bold">Phone slot: loading...</div>', 'bg-slate-50 text-slate-500');
+            if (!m || m.error) return wrap(`<div class="text-sm font-bold">${m && m.error ? 'Could not load phone details - check the internet and reopen' : 'No phone slot recorded'}</div>`, 'bg-slate-50 text-slate-600');
+            if (!m.slot && m.kind === 'none') return wrap('<div class="text-sm font-black">No phone</div><div class="text-[11px]">Does not keep a phone at college</div>', 'bg-slate-100 text-slate-700');
+            if (!m.slot && m.kind === 'keep' && m.keep) return wrap(`<div class="text-sm font-black">Allowed to keep phone</div><div class="text-[11px] truncate">${phEsc(m.keep.reason)}${m.keep.note ? ' - ' + phEsc(m.keep.note) : ''}</div>`, 'bg-sky-50 text-sky-800');
+            if (!m.slot) return wrap('<div class="text-sm font-bold">No phone slot recorded</div>', 'bg-slate-50 text-slate-600');
+            const banned = phBanActive(m.ban), out = m.st === 'out';
+            const chip = banned ? '<span class="bg-rose-600 text-white px-2 py-0.5 rounded text-[11px] font-black">BANNED</span>'
+                : `<span class="${out ? 'bg-amber-500' : 'bg-emerald-600'} text-white px-2 py-0.5 rounded text-[11px] font-black">${out ? 'Out' : 'In'}</span>`;
+            return wrap(`<div class="flex items-center gap-2 flex-wrap"><span class="text-base font-black">Box ${phEsc(m.box || m.slot.charAt(0))} – Slot ${phEsc(m.slot)}</span>${chip}</div><div class="text-[11px] opacity-80">Phone ${banned ? phBanText(m.ban) : (out ? 'with the student' : 'in the box')} · last recorded by staff ${phEsc(phFmtTime(m.at))}</div>`, banned ? 'bg-rose-50 text-rose-800' : 'bg-emerald-50 text-emerald-900');
+        }
         function phMineHTML() {
             const m = window.phMine;
             if (m === undefined) { window.phLoadMine(); return '<div class="text-center text-slate-500 py-10"><i class="fas fa-spinner fa-spin text-2xl"></i></div>'; }
+            if (m && m.error) return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-exclamation-triangle text-3xl text-amber-500"></i><p class="font-black text-slate-700 mt-3">Could not load phone details</p><p class="text-sm text-slate-500 mt-1">Check the internet connection and open this page again. (${phEsc(m.error)})</p></div>`;
             if (m && !m.slot && m.kind === 'none') return `<div class="bg-white rounded-2xl border p-8 text-center"><i class="fas fa-mobile-alt text-4xl text-slate-400"></i><p class="font-black text-slate-700 mt-3">No phone</p><p class="text-sm text-slate-500 mt-1">Recorded by staff: this student does not keep a phone at college.</p><p class="text-[11px] text-slate-400 mt-2">Recorded ${phEsc(phFmtTime(m.at))}${m.byName ? ' by ' + phEsc(m.byName) : ''}</p></div>`;
             if (m && !m.slot && m.kind === 'keep' && m.keep) {
                 const active = !m.keep.until || m.keep.until >= phIST().date;
@@ -13256,19 +13286,20 @@
             let html = phCoreRenderParentPortal.apply(this, arguments);
             if (want) window.parentTab = 'phone';
             const btn = `<button onclick="window.setParentTab('phone')" class="parent-tab flex-1 min-w-[95px] py-4 text-center font-bold text-sm relative ${want ? 'active' : 'text-slate-500 hover:bg-slate-50'}"><i class="fas fa-mobile-alt block text-2xl mb-2"></i> Phone</button>`;
+            window.phLoadMine();
             const bar = '<div class="flex overflow-x-auto border-b scroll-smooth">';
             const i = html.indexOf(bar);
-            if (i >= 0) html = html.slice(0, i + bar.length) + btn + html.slice(i + bar.length);
+            if (i >= 0) html = html.slice(0, i) + phMineBanner() + bar + btn + html.slice(i + bar.length);
             if (want) {
                 const tail = '<div class="pb-10"></div></div>';
                 const j = html.lastIndexOf(tail);
-                if (j >= 0) html = html.slice(0, j) + `<div class="pb-10">${phMineHTML()}</div></div>` + html.slice(j + tail.length);
+                if (j >= 0) html = html.slice(0, j) + `<div class="pb-10"><div id="phMineBox">${phMineHTML()}</div></div></div>` + html.slice(j + tail.length);
             }
             return html;
         };
         const phCoreSetParentTab = window.setParentTab;
         window.setParentTab = function(t) {
-            if (t === 'phone') window.phMine = undefined;   // fresh read each time the tab is opened
+            if (t === 'phone' && window.phMine && window.phMine.error) { window.phMine = undefined; window.phLoadMine(); }   // try again after a failure
             return phCoreSetParentTab.apply(this, arguments);
         };
 
