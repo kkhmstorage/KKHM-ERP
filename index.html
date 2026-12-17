@@ -12510,6 +12510,8 @@
         }
         function phToast(r) { if (r && r.msg) window.showToast(r.msg, r.ok ? 'success' : 'error'); }
         function phStamp(s, now, who) { s.at = now.iso; s.byName = who.name; return s; }
+        // A student marked "On Leave" (gone home) in the ERP leave register.
+        function phAtHome(adm) { const st = phStudent(adm); return !!(st && st.leaveStatus === 'On Leave'); }
         function phStudent(adm) { return (db.students || []).find(s => String(s.admNo).trim() === String(adm).trim()); }
         function phName(s) { const std = s && s.adm ? phStudent(s.adm) : null; return std ? std.name : (s && s.name) || ''; }
 
@@ -12718,6 +12720,7 @@
                     const s = slots[c];
                     if (!s || !s.adm || s.st !== 'out') return;
                     if (phPermLive(s.perm)) return;   // still allowed out (e.g. a permission for days)
+                    if (phAtHome(s.adm)) return;      // at home (On Leave): not expected back today
                     if (empty.includes(c)) { missing.push(c); return; }
                     s.st = 'in'; phStamp(s, now, who); n++;
                 });
@@ -12777,11 +12780,12 @@
             const v = phView(s);
             const st = PH_STYLE[v.kind];
             const rc = window.phRC;
-            const rcOut = rc && v.out && !v.permLive;
+            const rcOut = rc && v.out && !v.permLive && !(s && phAtHome(s.adm));
             const rcMarked = rc && rc.empty[code];
             let extra = '';
             if (v.banned && v.out) extra = '<div class="text-[10px] font-black text-rose-700">OUT - collect!</div>';
             else if (v.banned) extra = `<div class="text-[10px] font-bold text-rose-700 truncate">${phEsc(s.ban.untilAt ? 'to ' + phFmtTime(s.ban.untilAt).split(', ').pop() : 'to ' + phFmtDate(s.ban.until))}</div>`;
+            else if (v.out && phAtHome(s.adm)) extra = '<div class="text-[10px] font-bold text-sky-700 truncate"><i class="fas fa-home mr-0.5"></i>At home (On Leave)</div>';
             else if (v.overdue && v.perm.withdrawnAt) extra = '<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">WITHDRAWN - collect</div>';
             else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phPermTill(v.perm))})</div>`;
             else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${phPermTill(v.perm) ? ' · till ' + phEsc(phPermTill(v.perm)) : ''}</div>`;
@@ -13199,6 +13203,7 @@
                     : `<span class="text-[10px] font-black px-1.5 py-0.5 rounded ${v.out ? 'bg-amber-500' : 'bg-emerald-600'} text-white">${v.out ? 'Out' : 'In'}</span>`;
                 let extra = '';
                 if (v.banned) extra = phBanText(s.ban) + (v.out ? ' · phone is OUT' : '');
+                else if (v.out && phAtHome(s.adm)) extra = 'At home (On Leave)';
                 else if (v.overdue) extra = v.perm.withdrawnAt ? 'Permission withdrawn - collect' : 'OVERDUE (' + phPermTill(v.perm) + ')';
                 else if (v.out && v.perm) extra = v.perm.type + (phPermSpan(v.perm) ? ', ' + phPermSpan(v.perm) : '');
                 else if (v.out) extra = 'Given ' + phFmtTime(s.at);
@@ -13217,6 +13222,7 @@
             return phAllCodes().filter(c => {
                 const s = slots[c];
                 if (!s || !s.adm || s.st !== 'out') return false;
+                if (phAtHome(s.adm)) return false;            // at home (On Leave) - never on the notice
                 return !(excludePerm && phPermLive(s.perm));
             }).map(c => {
                 const s = slots[c], st = phStudent(s.adm) || {};
@@ -13258,7 +13264,9 @@
                 ? `<div class="divide-y border rounded-xl">${rows.map((r, i) => `<div class="px-3 py-2 flex gap-2 text-sm"><span class="w-6 text-slate-400">${i + 1}</span><span class="w-14 font-mono">${phEsc(r.cic)}</span><span class="flex-1 font-bold truncate">${phEsc(r.name)}</span><span class="text-slate-500">${phEsc(r.cls)}</span></div>`).join('')}</div>`
                 : '<p class="text-sm text-emerald-700 font-bold text-center py-4">No phones to list.</p>';
             const c = document.getElementById('phNoticeCount');
-            if (c) c.textContent = `${rows.length} on the notice` + (all !== rows.length ? ` (${all - rows.length} with special permission left out)` : '');
+            const slots = (window.phBoard && window.phBoard.slots) || {};
+            const home = Object.values(slots).filter(s => s && s.adm && s.st === 'out' && phAtHome(s.adm)).length;
+            if (c) c.textContent = `${rows.length} on the notice` + (all !== rows.length ? ` (${all - rows.length} with special permission left out)` : '') + (home ? ` · ${home} at home (On Leave) not listed` : '');
         }
         window.phNoticePreview = phNoticePreview;
         window.phOpenNotice = function() {
