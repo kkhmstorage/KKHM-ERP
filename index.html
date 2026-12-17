@@ -12305,7 +12305,7 @@
         }
         // A permission lets the phone be given only inside its allowed time.
         function phPermLive(p) {
-            if (!p) return false;
+            if (!p || p.withdrawnAt) return false;
             const t = phIST();
             if (p.mode === 'days') return t.date >= p.fromDate && t.date <= p.toDate;
             if (p.date !== t.date) return false;
@@ -12314,6 +12314,7 @@
         }
         function phPermOver(p) {
             if (!p) return false;
+            if (p.withdrawnAt) return true;
             const t = phIST();
             if (p.mode === 'days') return t.date > p.toDate;
             return p.date === t.date && !!p.to && t.mins > phToMins(p.to);
@@ -12466,6 +12467,26 @@
         function phName(s) { const std = s && s.adm ? phStudent(s.adm) : null; return std ? std.name : (s && s.name) || ''; }
 
         // ---------- actions ----------
+        // Cancel an out-of-hours permission before its time ends. The phone (if Out) must come back.
+        window.phPermWithdraw = async function(code) {
+            const s0 = ((window.phBoard && window.phBoard.slots) || {})[code];
+            if (!s0 || !s0.perm) return;
+            if (!confirm(`Withdraw the permission for ${code} ${phName(s0)} (${s0.perm.type}, ${phPermSpan(s0.perm)})?${s0.st === 'out' ? ' The phone must be returned.' : ''}`)) return;
+            const r = await phChange('perm_withdraw', (slots, now, cur, who) => {
+                const s = slots[code];
+                if (!s || !s.perm) return 'There is no permission on this slot.';
+                if (s.perm.withdrawnAt) return 'Already withdrawn.';
+                if (phPermOver(s.perm)) return 'This permission has already ended.';
+                s.perm.withdrawnAt = now.iso;
+                s.perm.withdrawnBy = who.name;
+                phStamp(s, now, who);
+                return { label: `${code} ${phName(s)}: permission withdrawn (${s.perm.type}, was ${phPermSpan(s.perm)})${s.st === 'out' ? ' - phone to be returned' : ''}` };
+            });
+            phToast(r);
+            if (r.ok) window.phCloseModal();
+            return r;
+        };
+
         window.phMark = async function(code, to, reason) {
             const r = await phChange(to === 'out' ? 'out' : 'in', (slots, now, cur, who) => {
                 const s = slots[code];
@@ -12676,6 +12697,7 @@
             let extra = '';
             if (v.banned && v.out) extra = '<div class="text-[10px] font-black text-rose-700">OUT - collect!</div>';
             else if (v.banned) extra = `<div class="text-[10px] font-bold text-rose-700 truncate">${phEsc(s.ban.untilAt ? 'to ' + phFmtTime(s.ban.untilAt).split(', ').pop() : 'to ' + phFmtDate(s.ban.until))}</div>`;
+            else if (v.overdue && v.perm.withdrawnAt) extra = '<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">WITHDRAWN - collect</div>';
             else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phPermTill(v.perm))})</div>`;
             else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${phPermTill(v.perm) ? ' · till ' + phEsc(phPermTill(v.perm)) : ''}</div>`;
             const ring = rc ? (rcMarked ? 'ring-4 ring-rose-500 border-rose-500 bg-rose-100' : (rcOut ? 'ring-2 ring-amber-400' : 'opacity-40')) : '';
@@ -12741,6 +12763,7 @@
                         <button type="button" ${phAfterWindow() && !rc ? '' : 'disabled'} onclick="window.phRCStart()" class="py-3 rounded-xl font-black text-sm ${phAfterWindow() && !rc ? 'bg-white text-[#022c22]' : 'bg-white/10 text-white/40'}" title="After 5:15 PM"><i class="fas fa-clipboard-check mr-1"></i> Return check</button>
                         <button type="button" ${last && !rc ? '' : 'disabled'} onclick="window.phUndo()" class="py-3 rounded-xl font-bold text-sm ${last && !rc ? 'bg-white/15 text-white' : 'bg-white/5 text-white/30'}"><i class="fas fa-undo mr-1"></i> Undo</button>
                         <button type="button" onclick="window.phOpenLog()" class="py-3 rounded-xl font-bold text-sm bg-white/15 text-white"><i class="fas fa-list mr-1"></i> Log</button>
+                        <button type="button" onclick="window.phPrintList()" class="col-span-2 sm:col-span-4 py-2.5 rounded-xl font-bold text-sm bg-white/10 text-white border border-white/20"><i class="fas fa-print mr-1"></i> Download / print slot list (PDF)</button>
                     </div>
                     ${last ? `<p class="text-[11px] text-emerald-200 mt-2 truncate">Last: ${phEsc(last.label)} - ${phEsc(last.byName)}, ${phEsc(phFmtTime(last.at))}</p>` : ''}
                     ${window.phIsAdmin() ? `<button type="button" onclick="window.phOpenManagers()" class="mt-2 text-[11px] font-bold text-emerald-200 underline"><i class="fas fa-user-cog mr-1"></i>Who can manage phones (admin, all teachers + ${((window.phConfig && window.phConfig.managers) || []).length} more)</button>` : ''}
@@ -12877,6 +12900,74 @@
             return r;
         };
 
+        // ---------- printable slot list (Print -> Save as PDF) ----------
+        function phListHTML() {
+            const b = window.phBoard || {};
+            const slots = b.slots || {}, L = phListsOf(b);
+            const now = phIST();
+            const cls = c => String(c || '').replace(' CS + Wafy', '');
+            const name = (adm, e) => phEsc(phAdmName(adm, e));
+            const ccls = (adm, e) => { const st = phStudent(adm); return phEsc(cls(st ? st.class : (e && e.cls))); };
+            const dateTxt = phFmtDate(now.date);
+            const head = t => `<div class="hd"><div><div class="col">KKHM ISLAMIC &amp; ARTS COLLEGE</div><div class="addr">Markaz Campus, Athavanad</div></div><div class="r">Mobile Phone Register<br><span>As on ${dateTxt}</span></div></div><h1>${t}</h1>`;
+            const boxCount = x => Array.from({ length: PH_SLOTS }, (_, i) => x + (i + 1)).filter(c => slots[c] && slots[c].adm).length;
+            const box = x => {
+                const n = boxCount(x);
+                const trs = Array.from({ length: PH_SLOTS }, (_, i) => x + (i + 1)).map(c => {
+                    const s = slots[c];
+                    return s && s.adm ? `<tr><td class="slot">${c}</td><td>${phEsc(s.adm)}</td><td class="nm">${name(s.adm, s)}</td><td>${ccls(s.adm, s)}</td><td class="chk"></td></tr>`
+                        : `<tr class="empty"><td class="slot">${c}</td><td>-</td><td class="nm">Empty</td><td></td><td class="chk"></td></tr>`;
+                }).join('');
+                return `<section>${head('Box ' + x)}<p class="sub">${n} of ${PH_SLOTS} slots filled${n < PH_SLOTS ? ' · ' + (PH_SLOTS - n) + ' empty' : ''}</p><table class="big"><thead><tr><th>Slot</th><th>Adm. No</th><th>Name</th><th>Class</th><th class="chk">&#10003;</th></tr></thead><tbody>${trs}</tbody></table></section>`;
+            };
+            const noneAdm = Object.keys(L.none).sort(), keepAdm = Object.keys(L.keep).sort();
+            const total = PH_BOXES.reduce((a, x) => a + boxCount(x), 0) + noneAdm.length + keepAdm.length;
+            const sumRows = PH_BOXES.map(x => { const n = boxCount(x); return `<tr><td>Box ${x} (${x}1-${x}${PH_SLOTS})</td><td>${n}${n < PH_SLOTS ? ' (' + (PH_SLOTS - n) + ' empty)' : ''}</td></tr>`; }).join('')
+                + `<tr><td>No phone</td><td>${noneAdm.length}</td></tr><tr><td>Allowed to keep phone</td><td>${keepAdm.length}</td></tr><tr class="tot"><td>Total</td><td>${total}</td></tr>`;
+            const keepReason = e => phEsc(e.reason === 'Other' ? (e.note || 'Other') : e.reason + (e.note ? ' - ' + e.note : '')) + (e.until ? ` (until ${phEsc(phFmtDate(e.until))})` : '');
+            const summary = `<section>${head('Phone slots - summary')}
+                <table class="sm"><thead><tr><th>Box / list</th><th>Students</th></tr></thead><tbody>${sumRows}</tbody></table>
+                <h2>No phone</h2><p class="sub">Students who do not keep a phone at college.</p>
+                ${noneAdm.length ? `<table class="sm"><thead><tr><th>No.</th><th>Adm. No</th><th>Name</th><th>Class</th></tr></thead><tbody>${noneAdm.map((a, i) => `<tr><td>${i + 1}</td><td>${phEsc(a)}</td><td class="nm">${name(a, L.none[a])}</td><td>${ccls(a, L.none[a])}</td></tr>`).join('')}</tbody></table>` : '<p class="sub">Nobody.</p>'}
+                <h2>Allowed to keep phone</h2><p class="sub">Students allowed to keep their phone for a special reason.</p>
+                ${keepAdm.length ? `<table class="sm"><thead><tr><th>No.</th><th>Adm. No</th><th>Name</th><th>Class</th><th>Reason</th></tr></thead><tbody>${keepAdm.map((a, i) => `<tr><td>${i + 1}</td><td>${phEsc(a)}</td><td class="nm">${name(a, L.keep[a])}</td><td>${ccls(a, L.keep[a])}</td><td>${keepReason(L.keep[a])}</td></tr>`).join('')}</tbody></table>` : '<p class="sub">Nobody.</p>'}
+                <p class="foot">Printed from KKHM ERP - Mobile Phone Register, ${phEsc(phFmtTime(now.iso))}. Phone time 3:30 - 5:15 PM.</p></section>`;
+            return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Phone Slot List ${dateTxt}</title><style>
+                @page { size: A4; margin: 14mm 14mm 12mm; }
+                body { font-family: Arial, "Helvetica Neue", sans-serif; color: #111; font-size: 11pt; margin: 0; }
+                section { page-break-after: always; break-after: page; } section:last-child { page-break-after: auto; break-after: auto; }
+                .hd { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2.5px solid #064e3b; padding-bottom: 6px; }
+                .col { font-weight: 800; font-size: 13pt; color: #064e3b; } .addr { font-size: 9pt; color: #555; }
+                .r { text-align: right; font-weight: 700; font-size: 10.5pt; } .r span { font-weight: 400; color: #555; font-size: 9pt; }
+                h1 { font-size: 22pt; margin: 14px 0 2px; color: #022c22; } h2 { font-size: 14pt; margin: 22px 0 2px; color: #022c22; }
+                .sub { margin: 0 0 8px; color: #444; font-size: 10pt; }
+                table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #999; padding: 4px 7px; text-align: left; }
+                th { background: #e6f2ee; font-size: 10pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+                table.sm { width: auto; min-width: 60%; } table.sm td { font-size: 10.5pt; }
+                table.big td { font-size: 11.5pt; height: 7.9mm; padding: 1px 8px; } td.slot { font-weight: 800; font-size: 13pt !important; width: 16mm; }
+                td.nm { font-weight: 600; } td.chk, th.chk { width: 12mm; text-align: center; } tr.empty td { color: #999; font-style: italic; }
+                tr.tot td { font-weight: 800; background: #f3f3f3; } .foot { margin-top: 18px; font-size: 9pt; color: #666; }
+            </style></head><body>${summary}${PH_BOXES.map(box).join('')}</body></html>`;
+        }
+        window.phListHTML = phListHTML;
+        window.phPrintList = function() {
+            if (!window.phBoard) { window.showToast('Phone data is still loading.', 'error'); return; }
+            const html = phListHTML();
+            const w = window.open('', '_blank');
+            if (w && w.document) {
+                w.document.open(); w.document.write(html); w.document.close();
+                setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 400);
+                window.showToast('Choose "Save as PDF" in the print window to download.', 'success');
+                return;
+            }
+            // Pop-up blocked: print through a hidden frame instead.
+            const f = document.createElement('iframe');
+            f.style.cssText = 'position:fixed;width:0;height:0;border:0;right:0;bottom:0';
+            document.body.appendChild(f);
+            f.contentDocument.open(); f.contentDocument.write(html); f.contentDocument.close();
+            setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) {} setTimeout(() => f.remove(), 60000); }, 400);
+        };
+
         // ---------- modal ----------
         window.phCloseModal = function() { const m = document.getElementById('phModal'); if (m) m.remove(); if (window.currentTab === 'phones') phRefreshGridOnly(); };
         function phModal(title, body, tone) {
@@ -12909,7 +13000,9 @@
             const today = phIST().date;
             const inWin = phInWindow();
             const banBox = v.banned ? `<div class="rounded-2xl bg-rose-600 text-white p-4 text-center"><i class="fas fa-ban text-3xl"></i><div class="font-black text-lg mt-1">BANNED - DO NOT GIVE</div><div class="text-sm font-bold">${phEsc(phBanText(s.ban))} (by ${phEsc(s.ban.byName || '')})</div>${v.out ? '<div class="mt-2 bg-white text-rose-700 rounded-lg py-1 font-black text-sm">This phone is OUT - collect it</div>' : ''}</div>` : '';
-            const permBox = v.perm ? `<div class="rounded-xl ${v.overdue ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${v.overdue ? ' - OVERDUE, collect the phone' : ''}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div></div>` : '';
+            const wd = v.perm && v.perm.withdrawnAt;
+            const canWithdraw = v.perm && !wd && !phPermOver(v.perm);
+            const permBox = v.perm ? `<div class="rounded-xl ${v.overdue || wd ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue || wd ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${wd ? '' : (v.overdue ? ' - OVERDUE, collect the phone' : '')}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div>${wd ? `<div class="mt-1 font-black text-rose-700"><i class="fas fa-times-circle mr-1"></i>Withdrawn ${phEsc(phFmtTime(v.perm.withdrawnAt))} by ${phEsc(v.perm.withdrawnBy || '')}${v.out ? ' - collect the phone' : ''}</div>` : ''}${canWithdraw ? `<button type="button" onclick="window.phPermWithdraw('${code}')" class="mt-2 w-full py-2.5 rounded-lg border-2 border-rose-300 bg-white text-rose-700 font-black text-sm"><i class="fas fa-times-circle mr-1"></i> Withdraw permission now</button>` : ''}</div>` : '';
             let main = '';
             if (v.out) main = phBtn('<i class="fas fa-box mr-1"></i> Mark In (returned)', `window.phMark('${code}','in')`, 'bg-emerald-600 text-white');
             else if (v.banned) main = `<button type="button" disabled class="w-full py-3 rounded-xl font-black text-sm bg-slate-200 text-slate-400"><i class="fas fa-ban mr-1"></i> Cannot give - banned</button>`;
@@ -13150,7 +13243,7 @@
                     <div class="text-xs font-black text-slate-500 uppercase">Phone status - last recorded by staff</div>
                     <div class="mt-2 flex items-center gap-3"><span class="text-lg font-black px-3 py-1 rounded-lg ${out ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white'}">${out ? 'Out (with student)' : 'In (in the box)'}</span></div>
                     <div class="text-sm text-slate-600 mt-2">Recorded ${phEsc(phFmtTime(m.at))}${m.byName ? ' by ' + phEsc(m.byName) : ''}</div>
-                    ${perm ? `<div class="mt-3 rounded-xl bg-amber-50 border border-amber-300 p-3 text-sm"><b>Given outside phone time</b><br>Reason: ${phEsc(perm.type)}${perm.note ? ' - ' + phEsc(perm.note) : ''}${phPermSpan(perm) ? `<div class="font-black text-amber-900 mt-1"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(perm))}</div>` : ''}<div class="text-xs text-slate-500">${phEsc(phFmtTime(perm.at))}${perm.byName ? ' by ' + phEsc(perm.byName) : ''}</div></div>` : ''}
+                    ${perm ? `<div class="mt-3 rounded-xl ${perm.withdrawnAt ? 'bg-rose-50 border-rose-300' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Given outside phone time</b><br>Reason: ${phEsc(perm.type)}${perm.note ? ' - ' + phEsc(perm.note) : ''}${phPermSpan(perm) ? `<div class="font-black text-amber-900 mt-1"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(perm))}</div>` : ''}<div class="text-xs text-slate-500">${phEsc(phFmtTime(perm.at))}${perm.byName ? ' by ' + phEsc(perm.byName) : ''}</div>${perm.withdrawnAt ? `<div class="mt-1 font-black text-rose-700"><i class="fas fa-times-circle mr-1"></i>Permission withdrawn ${phEsc(phFmtTime(perm.withdrawnAt))}${out ? ' - please return the phone to the office' : ''}</div>` : ''}</div>` : ''}
                     <p class="text-[11px] text-slate-400 mt-3">This is not live tracking. It shows what staff last recorded. Phone time is 3:30 - 5:15 PM.</p>
                 </div></div>`;
         }
