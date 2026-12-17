@@ -12744,7 +12744,7 @@
                 const act = window.phBox === b && !window.phSearch;
                 return `<button type="button" onclick="window.phSetBox('${b}')" class="flex-1 py-2.5 rounded-xl font-black text-sm border-2 ${act ? 'bg-[#022c22] text-white border-[#022c22]' : 'bg-white text-slate-700 border-slate-200'}">Box ${b}<span class="block text-[10px] font-bold ${act ? 'text-emerald-200' : 'text-slate-400'}">${c.in} in / ${c.out} out</span></button>`;
             }).join('');
-            const stat = (label, n, cls) => `<div class="rounded-xl ${cls} px-3 py-2 text-center"><div class="text-xl font-black">${n}</div><div class="text-[10px] font-bold uppercase tracking-wide">${label}</div></div>`;
+            const stat = (label, n, cls) => `<button type="button" data-count="${label.toLowerCase()}" onclick="window.phOpenCountList('${label.toLowerCase()}')" title="Show the list" class="rounded-xl ${cls} px-3 py-2 text-center hover:ring-2 hover:ring-emerald-400 active:scale-95 transition"><div class="text-xl font-black">${n}</div><div class="text-[10px] font-bold uppercase tracking-wide">${label} <i class="fas fa-list-ul opacity-50"></i></div></button>`;
             const rcBar = rc ? `
                 <div class="sticky bottom-0 z-20 mt-3 bg-rose-700 text-white rounded-2xl p-3 shadow-xl flex flex-col sm:flex-row items-center gap-2">
                     <div class="flex-1 text-sm font-bold"><i class="fas fa-clipboard-check mr-1"></i> Return check: tap only the slots that are EMPTY in the box. <span class="bg-white/20 rounded px-2 py-0.5 ml-1">${Object.keys(rc.empty).length} empty</span></div>
@@ -12966,6 +12966,35 @@
             document.body.appendChild(f);
             f.contentDocument.open(); f.contentDocument.write(html); f.contentDocument.close();
             setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) {} setTimeout(() => f.remove(), 60000); }, 400);
+        };
+
+        // ---------- list behind each count (Total / In / Out / Banned / Empty) ----------
+        window.phOpenCountList = function(kind) {
+            const slots = (window.phBoard && window.phBoard.slots) || {};
+            const pick = {
+                total: v => v.kind !== 'empty', in: v => v.kind !== 'empty' && !v.out, out: v => v.out,
+                banned: v => v.banned, empty: v => v.kind === 'empty'
+            }[kind];
+            if (!pick) return;
+            const codes = phAllCodes().filter(c => pick(phView(slots[c])));
+            const titles = { total: 'All students with a slot', in: 'Phones in the box', out: 'Phones out (with students)', banned: 'Banned phones', empty: 'Empty slots' };
+            const rows = codes.map(c => {
+                const s = slots[c], v = phView(s);
+                if (v.kind === 'empty') return `<button type="button" onclick="window.phOpenSlot('${c}')" class="w-full text-left px-3 py-2.5 flex items-center gap-3 hover:bg-slate-50"><span class="w-10 font-black text-slate-400">${c}</span><span class="flex-1 text-sm text-slate-400 italic">Empty - tap to assign</span></button>`;
+                const st = phStudent(s.adm) || {};
+                const chip = v.banned ? '<span class="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-600 text-white">Banned</span>'
+                    : `<span class="text-[10px] font-black px-1.5 py-0.5 rounded ${v.out ? 'bg-amber-500' : 'bg-emerald-600'} text-white">${v.out ? 'Out' : 'In'}</span>`;
+                let extra = '';
+                if (v.banned) extra = phBanText(s.ban) + (v.out ? ' · phone is OUT' : '');
+                else if (v.overdue) extra = v.perm.withdrawnAt ? 'Permission withdrawn - collect' : 'OVERDUE (' + phPermTill(v.perm) + ')';
+                else if (v.out && v.perm) extra = v.perm.type + (phPermSpan(v.perm) ? ', ' + phPermSpan(v.perm) : '');
+                else if (v.out) extra = 'Given ' + phFmtTime(s.at);
+                return `<button type="button" onclick="window.phOpenSlot('${c}')" class="w-full text-left px-3 py-2.5 flex items-center gap-3 hover:bg-emerald-50">
+                    <span class="w-10 font-black text-slate-800">${c}</span>
+                    <span class="flex-1 min-w-0"><span class="block font-bold text-sm text-slate-800 truncate">${phEsc(phName(s))}</span>
+                    <span class="block text-[11px] text-slate-500 truncate">${phEsc(s.adm)}${st.class ? ' · ' + phEsc(String(st.class).replace(' CS + Wafy', '')) : ''}${extra ? ' · ' + phEsc(extra) : ''}</span></span>${chip}</button>`;
+            }).join('');
+            phModal(`${titles[kind]} (${codes.length})`, `${rows ? `<div class="divide-y border rounded-xl">${rows}</div><p class="text-[11px] text-slate-400">Tap a row to open that slot.</p>` : '<p class="text-sm text-slate-400 text-center py-6">Nobody.</p>'}`, kind === 'banned' ? 'danger' : '');
         };
 
         // ---------- modal ----------
