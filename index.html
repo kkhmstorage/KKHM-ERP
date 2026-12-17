@@ -12244,7 +12244,7 @@
         }
         function phBanText(b) {
             if (!b) return '';
-            return b.untilAt ? `until ${phFmtTime(b.untilAt)}` : `until ${phFmtDate(b.until)} (end of day)`;
+            return (b.untilAt ? `until ${phFmtTime(b.untilAt)}` : `until ${phFmtDate(b.until)} (end of day)`) + (b.reason ? ` - ${b.reason}` : '');
         }
         const phBoardRef = doc(firestore, 'phone_register', 'board');
         const phConfigRef = doc(firestore, 'phone_register', 'config');
@@ -12487,6 +12487,42 @@
             return r;
         };
 
+        // Check a special permission and put it on the slot; returns an error text or ''.
+        function phApplyReason(s, reason, now, who) {
+            if (reason.mode === 'days') {
+                const d = /^\d{4}-\d\d-\d\d$/;
+                if (!d.test(reason.fromDate || '') || !d.test(reason.toDate || '')) return 'Enter the allowed days (from and to).';
+                if (reason.toDate < reason.fromDate) return '"To" date must be on or after "From" date.';
+                if (reason.fromDate > now.date) return 'The phone is given now, so "From" must be today or earlier.';
+                if (reason.toDate < now.date) return 'The allowed days are already over. Check the "To" date.';
+                if (reason.toDate > phAddDays(now.date, 90)) return 'At most 90 days.';
+                s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'days', fromDate: reason.fromDate, toDate: reason.toDate, date: now.date, at: now.iso, byName: who.name };
+                return '';
+            }
+            if (!/^\d\d:\d\d$/.test(reason.from || '') || !/^\d\d:\d\d$/.test(reason.to || '')) return 'Enter the allowed time (from and to).';
+            if (phToMins(reason.to) <= phToMins(reason.from)) return '"To" time must be after "From" time.';
+            if (phToMins(reason.to) < now.mins) return 'The allowed time is already over. Check the "To" time.';
+            s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'time', from: reason.from, to: reason.to, date: now.date, at: now.iso, byName: who.name };
+            return '';
+        }
+        // A phone that is already Out (e.g. after Give to all) gets a special permission, so it may stay out.
+        window.phPermAdd = async function(code, reason) {
+            const r = await phChange('perm_add', (slots, now, cur, who) => {
+                const s = slots[code];
+                if (!s || !s.adm) return 'This slot is empty.';
+                if (phView(s).banned) return `${code} is BANNED ${phBanText(s.ban)}. No permission can be given.`;
+                if (s.st !== 'out') return `${code} is In. Use "Give with this reason".`;
+                const err = phApplyReason(s, reason, now, who);
+                if (err) return err;
+                phStamp(s, now, who);
+                const p = s.perm;
+                return { label: `${code} ${phName(s)}: special permission - ${p.type}${p.note ? ' - ' + p.note : ''}, allowed ${phPermSpan(p)}` };
+            });
+            phToast(r);
+            if (r.ok) window.phCloseModal();
+            return r;
+        };
+
         window.phMark = async function(code, to, reason) {
             const r = await phChange(to === 'out' ? 'out' : 'in', (slots, now, cur, who) => {
                 const s = slots[code];
@@ -12502,23 +12538,12 @@
                 if (v.out) return `${code} is already Out.`;
                 const inWin = now.mins >= PH_WIN_FROM && now.mins <= PH_WIN_TO;
                 let detail = '';
-                if (!inWin) {
-                    const perm = phPermLive(s.perm) ? s.perm : null;
-                    if (!perm && !reason) return 'Outside 3:30-5:15 PM a reason and the allowed time are needed.';
-                    if (reason && reason.mode === 'days') {
-                        const d = /^\d{4}-\d\d-\d\d$/;
-                        if (!d.test(reason.fromDate || '') || !d.test(reason.toDate || '')) return 'Enter the allowed days (from and to).';
-                        if (reason.toDate < reason.fromDate) return '"To" date must be on or after "From" date.';
-                        if (reason.fromDate > now.date) return 'The phone is given now, so "From" must be today or earlier.';
-                        if (reason.toDate < now.date) return 'The allowed days are already over. Check the "To" date.';
-                        if (reason.toDate > phAddDays(now.date, 90)) return 'At most 90 days.';
-                        s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'days', fromDate: reason.fromDate, toDate: reason.toDate, date: now.date, at: now.iso, byName: who.name };
-                    } else if (reason) {
-                        if (!/^\d\d:\d\d$/.test(reason.from || '') || !/^\d\d:\d\d$/.test(reason.to || '')) return 'Enter the allowed time (from and to).';
-                        if (phToMins(reason.to) <= phToMins(reason.from)) return '"To" time must be after "From" time.';
-                        if (phToMins(reason.to) < now.mins) return 'The allowed time is already over. Check the "To" time.';
-                        s.perm = { type: reason.type, note: (reason.note || '').slice(0, 120), mode: 'time', from: reason.from, to: reason.to, date: now.date, at: now.iso, byName: who.name };
-                    }
+                if (!inWin && !reason && !phPermLive(s.perm)) return 'Outside 3:30-5:15 PM a reason and the allowed time are needed.';
+                if (reason) {                      // a special permission can be given at any time of day
+                    const err = phApplyReason(s, reason, now, who);
+                    if (err) return err;
+                }
+                if (reason || !inWin) {
                     const p = s.perm;
                     detail = `Reason: ${p.type}${p.note ? ' - ' + p.note : ''}${phPermSpan(p) ? ', allowed ' + phPermSpan(p) : ''}`;
                 }
@@ -12531,10 +12556,37 @@
             return r;
         };
 
-        window.phBan = async function(code, amount, unit) {
+        function phMakeBan(now, amount, unit, who, reason) {
+            const b = unit === 'hours'
+                ? (() => { const untilAt = new Date(new Date(now.iso).getTime() + amount * 3600000).toISOString();
+                    return { until: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(untilAt)), untilAt, hours: amount }; })()
+                : { until: phAddDays(now.date, amount - 1), days: amount };
+            Object.assign(b, { at: now.iso, byName: who.name });
+            if (reason) b.reason = String(reason).slice(0, 120);
+            return b;
+        }
+        const phBanLen = (amount, unit) => `${amount} ${unit === 'hours' ? 'hour' : 'day'}${amount > 1 ? 's' : ''}`;
+        function phBanCheck(amount, unit) {
+            if (amount < 1 || amount > (unit === 'hours' ? 168 : 90)) { window.showToast(unit === 'hours' ? 'Hours must be 1 to 168.' : 'Days must be 1 to 90.', 'error'); return false; }
+            return true;
+        }
+        // Ban buttons (hours, days, any number) - used for one slot and for a group.
+        function phBanControls(call, reasonRequired) {
+            const b = 'py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm';
+            return `<input id="phBanReason" maxlength="120" placeholder="Reason${reasonRequired ? ' (needed)' : ' (optional)'} - e.g. phone used in class" class="w-full px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm mb-2">
+                <div class="grid grid-cols-4 gap-2">${PH_BAN_HOURS.map(d => `<button type="button" onclick="${call}(${d},'hours')" class="${b}">${d} hr${d > 1 ? 's' : ''}</button>`).join('')}</div>
+                <div class="grid grid-cols-4 gap-2 mt-2">${PH_BAN_DAYS.map(d => `<button type="button" onclick="${call}(${d},'days')" class="${b}">${d} day${d > 1 ? 's' : ''}</button>`).join('')}</div>
+                <div class="flex gap-2 mt-2"><input id="phBanN" type="number" min="1" max="168" inputmode="numeric" placeholder="Other" class="w-24 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold">
+                    <select id="phBanUnit" class="flex-1 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold"><option value="hours">hours</option><option value="days">days</option></select>
+                    <button type="button" onclick="${call}(document.getElementById('phBanN').value, document.getElementById('phBanUnit').value)" class="px-4 rounded-lg bg-rose-600 text-white font-black text-sm">Ban</button></div>`;
+        }
+        const phBanReasonVal = () => ((document.getElementById('phBanReason') || {}).value || '').trim();
+        window.phBanPick = function(code, amount, unit) { return window.phBan(code, amount, unit, phBanReasonVal()); };
+
+        window.phBan = async function(code, amount, unit, reason) {
             unit = unit === 'hours' ? 'hours' : 'days';
             amount = parseInt(amount, 10) || 0;
-            if (amount && (amount < 1 || amount > (unit === 'hours' ? 168 : 90))) { window.showToast(unit === 'hours' ? 'Hours must be 1 to 168.' : 'Days must be 1 to 90.', 'error'); return { ok: false }; }
+            if (amount && !phBanCheck(amount, unit)) return { ok: false };
             const days = amount;
             const r = await phChange(amount ? 'ban' : 'unban', (slots, now, cur, who) => {
                 const s = slots[code];
@@ -12545,15 +12597,9 @@
                     phStamp(s, now, who);
                     return { label: `${code} ${phName(s)}: ban lifted` };
                 }
-                if (unit === 'hours') {
-                    const untilAt = new Date(new Date(now.iso).getTime() + amount * 3600000).toISOString();
-                    const endDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(untilAt));
-                    s.ban = { until: endDate, untilAt, hours: amount, at: now.iso, byName: who.name };
-                } else {
-                    s.ban = { until: phAddDays(now.date, days - 1), days, at: now.iso, byName: who.name };
-                }
+                s.ban = phMakeBan(now, amount, unit, who, reason);
                 phStamp(s, now, who);
-                return { label: `${code} ${phName(s)}: banned for ${amount} ${unit === 'hours' ? 'hour' : 'day'}${amount > 1 ? 's' : ''} (${phBanText(s.ban)})` };
+                return { label: `${code} ${phName(s)}: banned for ${phBanLen(amount, unit)} (${phBanText(s.ban)})${reason ? ' - ' + reason : ''}` };
             });
             phToast(r);
             if (r.ok) window.phCloseModal();
@@ -12700,10 +12746,14 @@
             else if (v.overdue && v.perm.withdrawnAt) extra = '<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">WITHDRAWN - collect</div>';
             else if (v.overdue) extra = `<div class="text-[10px] font-black text-white bg-rose-600 rounded px-1 truncate">OVERDUE (${phEsc(phPermTill(v.perm))})</div>`;
             else if (v.out && v.perm) extra = `<div class="text-[10px] font-bold text-amber-800 truncate">${phEsc(v.perm.type)}${phPermTill(v.perm) ? ' · till ' + phEsc(phPermTill(v.perm)) : ''}</div>`;
-            const ring = rc ? (rcMarked ? 'ring-4 ring-rose-500 border-rose-500 bg-rose-100' : (rcOut ? 'ring-2 ring-amber-400' : 'opacity-40')) : '';
-            const click = rc ? (rcOut ? `window.phRCToggle('${code}')` : '') : `window.phOpenSlot('${code}')`;
+            const sel = window.phSel;
+            const selOn = sel && sel.codes[code];
+            const ring = rc ? (rcMarked ? 'ring-4 ring-rose-500 border-rose-500 bg-rose-100' : (rcOut ? 'ring-2 ring-amber-400' : 'opacity-40'))
+                : (sel ? (v.kind === 'empty' ? 'opacity-40' : (selOn ? 'ring-4 ring-sky-500 border-sky-500' : '')) : '');
+            const click = rc ? (rcOut ? `window.phRCToggle('${code}')` : '')
+                : (sel ? (v.kind === 'empty' ? '' : `window.phSelToggle('${code}')`) : `window.phOpenSlot('${code}')`);
             return `<button type="button" ${click ? `onclick="${click}"` : 'disabled'} data-slot="${code}" class="ph-card text-left rounded-xl border-2 p-2 min-h-[78px] flex flex-col gap-1 ${st.card} ${ring} active:scale-95 transition">
-                <div class="flex items-center justify-between gap-1"><span class="font-black text-slate-800 text-sm">${code}</span><span class="text-[10px] font-black px-1.5 py-0.5 rounded ${rcMarked ? 'bg-rose-600 text-white' : st.chip}">${rcMarked ? 'EMPTY' : st.label}</span></div>
+                <div class="flex items-center justify-between gap-1"><span class="font-black text-slate-800 text-sm">${code}</span><span class="text-[10px] font-black px-1.5 py-0.5 rounded ${rcMarked ? 'bg-rose-600 text-white' : (selOn ? 'bg-sky-600 text-white' : st.chip)}">${rcMarked ? 'EMPTY' : (selOn ? '&#10003; ' + st.label : st.label)}</span></div>
                 <div class="text-[11px] font-semibold text-slate-700 leading-tight line-clamp-2 break-words">${v.kind === 'empty' ? '<span class="text-slate-400">-</span>' : phEsc(phName(s))}</div>${extra}</button>`;
         }
         function phMainHTML() {
@@ -12750,6 +12800,17 @@
                     <div class="flex-1 text-sm font-bold"><i class="fas fa-clipboard-check mr-1"></i> Return check: tap only the slots that are EMPTY in the box. <span class="bg-white/20 rounded px-2 py-0.5 ml-1">${Object.keys(rc.empty).length} empty</span></div>
                     <div class="flex gap-2 w-full sm:w-auto"><button type="button" onclick="window.phRCCancel()" class="flex-1 bg-white/15 px-4 py-2.5 rounded-xl font-bold text-sm">Cancel</button><button type="button" onclick="window.phReturnFinish()" class="flex-1 bg-white text-rose-700 px-5 py-2.5 rounded-xl font-black text-sm">Finish</button></div>
                 </div>` : '';
+            const sel = window.phSel;
+            const nSel = sel ? Object.keys(sel.codes).length : 0;
+            const selBar = sel ? `
+                <div class="sticky bottom-0 z-20 mt-3 bg-sky-800 text-white rounded-2xl p-3 shadow-xl space-y-2">
+                    <div class="flex items-center justify-between gap-2 text-sm font-bold"><span><i class="fas fa-check-double mr-1"></i>Group: tap slots to select <span class="bg-white/20 rounded px-2 py-0.5 ml-1">${nSel} selected</span></span>
+                        <button type="button" onclick="window.phSelBox()" class="text-xs underline">${window.phBox === 'X' ? '' : 'Select all in Box ' + phEsc(window.phBox)}</button></div>
+                    <div class="grid grid-cols-3 gap-2">
+                        <button type="button" onclick="window.phSelCancel()" class="bg-white/15 py-2.5 rounded-xl font-bold text-sm">Cancel</button>
+                        <button type="button" ${nSel ? '' : 'disabled'} onclick="window.phGroupInAsk()" class="${nSel ? 'bg-emerald-500' : 'bg-white/10 text-white/40'} py-2.5 rounded-xl font-black text-sm"><i class="fas fa-box mr-1"></i>Mark In</button>
+                        <button type="button" ${nSel ? '' : 'disabled'} onclick="window.phOpenGroupBan()" class="${nSel ? 'bg-rose-500' : 'bg-white/10 text-white/40'} py-2.5 rounded-xl font-black text-sm"><i class="fas fa-ban mr-1"></i>Ban</button></div>
+                </div>` : '';
             return `
             <div class="max-w-5xl mx-auto space-y-3 pb-24">
                 <div class="bg-[#022c22] text-white rounded-2xl p-4 shadow">
@@ -12759,11 +12820,12 @@
                         <span class="text-[11px] font-black px-2.5 py-1 rounded-full ${inWin ? 'bg-emerald-400 text-emerald-950' : 'bg-white/15 text-white'}">${inWin ? 'Phone time open' : 'Phone time 3:30-5:15 PM'}</span>
                     </div>
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3">
-                        <button type="button" ${inWin && !rc ? '' : 'disabled'} onclick="window.phOpenGiveAll()" class="py-3 rounded-xl font-black text-sm ${inWin && !rc ? 'bg-amber-400 text-amber-950' : 'bg-white/10 text-white/40'}"><i class="fas fa-hand-holding mr-1"></i> Give to all</button>
-                        <button type="button" ${phAfterWindow() && !rc ? '' : 'disabled'} onclick="window.phRCStart()" class="py-3 rounded-xl font-black text-sm ${phAfterWindow() && !rc ? 'bg-white text-[#022c22]' : 'bg-white/10 text-white/40'}" title="After 5:15 PM"><i class="fas fa-clipboard-check mr-1"></i> Return check</button>
+                        <button type="button" ${inWin && !rc && !sel ? '' : 'disabled'} onclick="window.phOpenGiveAll()" class="py-3 rounded-xl font-black text-sm ${inWin && !rc && !sel ? 'bg-amber-400 text-amber-950' : 'bg-white/10 text-white/40'}"><i class="fas fa-hand-holding mr-1"></i> Give to all</button>
+                        <button type="button" ${phAfterWindow() && !rc && !sel ? '' : 'disabled'} onclick="window.phRCStart()" class="py-3 rounded-xl font-black text-sm ${phAfterWindow() && !rc && !sel ? 'bg-white text-[#022c22]' : 'bg-white/10 text-white/40'}" title="After 5:15 PM"><i class="fas fa-clipboard-check mr-1"></i> Return check</button>
                         <button type="button" ${last && !rc ? '' : 'disabled'} onclick="window.phUndo()" class="py-3 rounded-xl font-bold text-sm ${last && !rc ? 'bg-white/15 text-white' : 'bg-white/5 text-white/30'}"><i class="fas fa-undo mr-1"></i> Undo</button>
                         <button type="button" onclick="window.phOpenLog()" class="py-3 rounded-xl font-bold text-sm bg-white/15 text-white"><i class="fas fa-list mr-1"></i> Log</button>
-                        <button type="button" onclick="window.phPrintList()" class="col-span-2 sm:col-span-4 py-2.5 rounded-xl font-bold text-sm bg-white/10 text-white border border-white/20"><i class="fas fa-print mr-1"></i> Download / print slot list (PDF)</button>
+                        <button type="button" ${rc || sel ? 'disabled' : ''} onclick="window.phSelStart()" class="col-span-2 sm:col-span-2 py-2.5 rounded-xl font-bold text-sm ${rc || sel ? 'bg-white/5 text-white/30' : 'bg-sky-500 text-white'}"><i class="fas fa-check-double mr-1"></i> Select a group (ban / mark In)</button>
+                        <button type="button" onclick="window.phPrintList()" class="col-span-2 sm:col-span-2 py-2.5 rounded-xl font-bold text-sm bg-white/10 text-white border border-white/20"><i class="fas fa-print mr-1"></i> Download / print slot list (PDF)</button>
                     </div>
                     ${last ? `<p class="text-[11px] text-emerald-200 mt-2 truncate">Last: ${phEsc(last.label)} - ${phEsc(last.byName)}, ${phEsc(phFmtTime(last.at))}</p>` : ''}
                     ${window.phIsAdmin() ? `<button type="button" onclick="window.phOpenManagers()" class="mt-2 text-[11px] font-bold text-emerald-200 underline"><i class="fas fa-user-cog mr-1"></i>Who can manage phones (admin, all teachers + ${((window.phConfig && window.phConfig.managers) || []).length} more)</button>` : ''}
@@ -12775,10 +12837,10 @@
                 <div class="relative"><i class="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-sm"></i>
                     <input id="phSearchBox" type="search" value="${phEsc(window.phSearch)}" oninput="window.phSetSearch(this.value)" placeholder="Search slot (B7) or student name / adm. no" class="w-full pl-9 pr-3 py-3 rounded-xl border-2 border-slate-200 text-sm font-semibold focus:border-emerald-500 outline-none"></div>
                 <div id="phMain">${phMainHTML()}</div>
-                ${rcBar}
+                ${rcBar}${selBar}
             </div>`;
         };
-        window.phSetBox = function(b) { window.phBox = b; window.phSearch = ''; window.renderApp(); };
+        window.phSetBox = function(b) { if (window.phSel && b === 'X') return; window.phBox = b; window.phSearch = ''; window.renderApp(); };
         window.phSetSearch = function(v) { window.phSearch = v; phRefreshGridOnly(); };
 
         // ---------- Others: students with no phone / allowed to keep their phone ----------
@@ -12968,6 +13030,73 @@
             setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) {} setTimeout(() => f.remove(), 60000); }, 400);
         };
 
+        // ---------- group: select several slots, then ban them or mark them In together ----------
+        window.phSel = null;
+        window.phSelStart = function() { window.phRC = null; window.phSel = { codes: {} }; if (window.phBox === 'X') window.phBox = 'A'; window.renderApp(); };
+        window.phSelCancel = function() { window.phSel = null; window.renderApp(); };
+        window.phSelToggle = function(code) {
+            if (!window.phSel) return;
+            if (window.phSel.codes[code]) delete window.phSel.codes[code]; else window.phSel.codes[code] = true;
+            window.renderApp();
+        };
+        window.phSelBox = function() {
+            if (!window.phSel || window.phBox === 'X') return;
+            const slots = (window.phBoard && window.phBoard.slots) || {};
+            const codes = Array.from({ length: PH_SLOTS }, (_, i) => window.phBox + (i + 1)).filter(c => slots[c] && slots[c].adm);
+            const allOn = codes.every(c => window.phSel.codes[c]);
+            codes.forEach(c => { if (allOn) delete window.phSel.codes[c]; else window.phSel.codes[c] = true; });
+            window.renderApp();
+        };
+        const phSelCodes = () => Object.keys((window.phSel && window.phSel.codes) || {}).sort((a, b) => phAllCodes().indexOf(a) - phAllCodes().indexOf(b));
+        const phSelNames = codes => codes.map(c => `${c} ${phName(((window.phBoard || {}).slots || {})[c])}`).join(', ');
+        window.phOpenGroupBan = function() {
+            const codes = phSelCodes();
+            if (!codes.length) return;
+            phModal(`Ban ${codes.length} phone${codes.length > 1 ? 's' : ''} together`, `
+                <div class="rounded-xl border bg-slate-50 p-3 text-xs text-slate-700 max-h-32 overflow-y-auto">${phEsc(phSelNames(codes))}</div>
+                <p class="text-sm text-slate-600">Write the common reason, then choose how long. All selected phones get the same ban.</p>
+                ${phBanControls('window.phGroupBanPick', true)}`, 'danger');
+        };
+        window.phGroupBanPick = function(amount, unit) {
+            const reason = phBanReasonVal();
+            if (!reason) { window.showToast('Write the reason for the group ban.', 'error'); return; }
+            return window.phGroupBan(phSelCodes(), amount, unit, reason);
+        };
+        window.phGroupBan = async function(codes, amount, unit, reason) {
+            unit = unit === 'hours' ? 'hours' : 'days';
+            amount = parseInt(amount, 10) || 0;
+            if (!phBanCheck(amount, unit)) return { ok: false };
+            const r = await phChange('group_ban', (slots, now, cur, who) => {
+                const done = [];
+                codes.forEach(c => { const s = slots[c]; if (!s || !s.adm) return; s.ban = phMakeBan(now, amount, unit, who, reason); phStamp(s, now, who); done.push(c); });
+                if (!done.length) return 'None of the selected slots has a student.';
+                const out = done.filter(c => slots[c].st === 'out');
+                return { label: `Group ban (${done.length}): ${done.join(', ')} for ${phBanLen(amount, unit)} - ${reason}${out.length ? ` (${out.join(', ')} still Out - collect)` : ''}` };
+            });
+            phToast(r);
+            if (r.ok) { window.phSel = null; window.phCloseModal(); window.renderApp(); }
+            return r;
+        };
+        window.phGroupInAsk = function() {
+            const codes = phSelCodes();
+            const slots = (window.phBoard && window.phBoard.slots) || {};
+            const outs = codes.filter(c => slots[c] && slots[c].st === 'out');
+            if (!outs.length) { window.showToast('None of the selected phones is Out.', 'error'); return; }
+            if (!confirm(`Mark ${outs.length} phone${outs.length > 1 ? 's' : ''} In (returned)?\n${phSelNames(outs)}`)) return;
+            return window.phGroupIn(codes);
+        };
+        window.phGroupIn = async function(codes) {
+            const r = await phChange('group_in', (slots, now, cur, who) => {
+                const done = [];
+                codes.forEach(c => { const s = slots[c]; if (!s || !s.adm || s.st !== 'out') return; s.st = 'in'; phStamp(s, now, who); done.push(c); });
+                if (!done.length) return 'None of the selected phones is Out.';
+                return { label: `Group In (${done.length}): ${done.join(', ')} returned` };
+            });
+            phToast(r);
+            if (r.ok) { window.phSel = null; window.renderApp(); }
+            return r;
+        };
+
         // ---------- list behind each count (Total / In / Out / Banned / Empty) ----------
         window.phOpenCountList = function(kind) {
             const slots = (window.phBoard && window.phBoard.slots) || {};
@@ -13033,11 +13162,8 @@
             const canWithdraw = v.perm && !wd && !phPermOver(v.perm);
             const permBox = v.perm ? `<div class="rounded-xl ${v.overdue || wd ? 'bg-rose-50 border-rose-400' : 'bg-amber-50 border-amber-300'} border p-3 text-sm"><b>Permission:</b> ${phEsc(v.perm.type)}${v.perm.note ? ' - ' + phEsc(v.perm.note) : ''}${phPermSpan(v.perm) ? `<div class="font-black ${v.overdue || wd ? 'text-rose-700' : 'text-amber-900'}"><i class="far fa-clock mr-1"></i>Allowed ${phEsc(phPermSpan(v.perm))}${wd ? '' : (v.overdue ? ' - OVERDUE, collect the phone' : '')}</div>` : ''}<div class="text-xs text-slate-500">by ${phEsc(v.perm.byName || '')}, ${phEsc(phFmtTime(v.perm.at))}</div>${wd ? `<div class="mt-1 font-black text-rose-700"><i class="fas fa-times-circle mr-1"></i>Withdrawn ${phEsc(phFmtTime(v.perm.withdrawnAt))} by ${phEsc(v.perm.withdrawnBy || '')}${v.out ? ' - collect the phone' : ''}</div>` : ''}${canWithdraw ? `<button type="button" onclick="window.phPermWithdraw('${code}')" class="mt-2 w-full py-2.5 rounded-lg border-2 border-rose-300 bg-white text-rose-700 font-black text-sm"><i class="fas fa-times-circle mr-1"></i> Withdraw permission now</button>` : ''}</div>` : '';
             let main = '';
-            if (v.out) main = phBtn('<i class="fas fa-box mr-1"></i> Mark In (returned)', `window.phMark('${code}','in')`, 'bg-emerald-600 text-white');
-            else if (v.banned) main = `<button type="button" disabled class="w-full py-3 rounded-xl font-black text-sm bg-slate-200 text-slate-400"><i class="fas fa-ban mr-1"></i> Cannot give - banned</button>`;
-            else if (inWin || v.permLive) main = phBtn('<i class="fas fa-hand-holding mr-1"></i> Mark Out (give phone)', `window.phMark('${code}','out')`, 'bg-amber-500 text-white');
-            else main = `<div class="rounded-xl border-2 border-amber-300 bg-amber-50 p-3 space-y-2">
-                    <div class="text-sm font-black text-amber-900"><i class="fas fa-clock mr-1"></i>Outside phone time - choose the reason</div>
+            const reasonForm = (title, btn, keep) => `<div class="rounded-xl border-2 border-amber-300 bg-amber-50 p-3 space-y-2">
+                    <div class="text-sm font-black text-amber-900"><i class="fas fa-clock mr-1"></i>${title}</div>
                     <div class="grid grid-cols-2 gap-2">${PH_REASONS.map(r => `<button type="button" onclick="window.phPickReason(this,'${r}')" class="ph-reason py-2.5 rounded-lg border-2 border-amber-300 bg-white text-sm font-bold text-amber-900">${r}</button>`).join('')}</div>
                     <input id="phReasonNote" maxlength="120" placeholder="Note (who called, exam name...) - needed for Urgent" class="w-full px-3 py-2.5 rounded-lg border-2 border-amber-200 text-sm">
                     <div class="grid grid-cols-2 gap-1 bg-white rounded-lg p-1 border-2 border-amber-200">
@@ -13049,8 +13175,15 @@
                     <div id="phPermDaysBox" class="grid grid-cols-2 gap-2 hidden">
                         <label class="text-[11px] font-black text-amber-900 uppercase">From date<input id="phPermFromDate" type="date" value="${phIST().date}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label>
                         <label class="text-[11px] font-black text-amber-900 uppercase">To date<input id="phPermToDate" type="date" value="${phAddDays(phIST().date, 1)}" min="${phIST().date}" class="mt-1 w-full px-2 py-2.5 rounded-lg border-2 border-amber-200 text-sm font-bold normal-case"></label></div>
-                    ${phBtn('<i class="fas fa-hand-holding mr-1"></i> Give with this reason', `window.phGiveWithReason('${code}')`, 'bg-amber-500 text-white')}
+                    ${phBtn(`<i class="fas fa-hand-holding mr-1"></i> ${btn}`, `window.phGiveWithReason('${code}'${keep ? ',true' : ''})`, 'bg-amber-500 text-white')}
                     <p class="text-[11px] text-amber-800">The reason and the allowed time are shown to staff, in the log and to the student/parent. After the "To" time (or after the last day) the slot shows OVERDUE until the phone is marked In.</p></div>`;
+            const more = (label, inner) => `<details class="rounded-xl border-2 border-amber-200"><summary class="px-3 py-2.5 text-sm font-black text-amber-900 cursor-pointer"><i class="fas fa-plus-circle mr-1"></i>${label}</summary><div class="p-2 pt-0">${inner}</div></details>`;
+            if (v.out) main = phBtn('<i class="fas fa-box mr-1"></i> Mark In (returned)', `window.phMark('${code}','in')`, 'bg-emerald-600 text-white')
+                + (!v.banned && !v.permLive ? more('Special permission - let the student keep this phone', reasonForm('Special permission for this phone (already Out)', 'Save permission', true)) : '');
+            else if (v.banned) main = `<button type="button" disabled class="w-full py-3 rounded-xl font-black text-sm bg-slate-200 text-slate-400"><i class="fas fa-ban mr-1"></i> Cannot give - banned</button>`;
+            else if (inWin || v.permLive) main = phBtn('<i class="fas fa-hand-holding mr-1"></i> Mark Out (give phone)', `window.phMark('${code}','out')`, 'bg-amber-500 text-white')
+                + more('Give with special permission (after 5:15 PM or for days)', reasonForm('Special permission - choose the reason', 'Give with this reason'));
+            else main = reasonForm('Outside phone time - choose the reason', 'Give with this reason');
             const otherFree = phAllCodes().filter(c => !(window.phBoard.slots[c] && window.phBoard.slots[c].adm));
             phModal(`Slot ${code}`, `
                 <div class="flex items-center gap-3"><div class="w-14 h-14 rounded-2xl bg-[#022c22] text-white flex items-center justify-center font-black text-lg">${code}</div>
@@ -13058,11 +13191,7 @@
                     <div class="text-xs mt-0.5"><span class="font-black px-1.5 py-0.5 rounded ${PH_STYLE[v.out ? 'out' : 'in'].chip}">${v.out ? 'Out' : 'In'}</span> <span class="text-slate-500">recorded ${phEsc(phFmtTime(s.at))} by ${phEsc(s.byName || '')}</span></div></div></div>
                 ${banBox}${permBox}${main}
                 <div class="border-t pt-4"><div class="text-xs font-black text-slate-500 uppercase mb-2">Ban this phone</div>
-                    <div class="grid grid-cols-4 gap-2">${PH_BAN_HOURS.map(d => `<button type="button" onclick="window.phBan('${code}',${d},'hours')" class="py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm">${d} hr${d > 1 ? 's' : ''}</button>`).join('')}</div>
-                    <div class="grid grid-cols-4 gap-2 mt-2">${PH_BAN_DAYS.map(d => `<button type="button" onclick="window.phBan('${code}',${d},'days')" class="py-2.5 rounded-lg bg-rose-50 border-2 border-rose-200 text-rose-700 font-black text-sm">${d} day${d > 1 ? 's' : ''}</button>`).join('')}</div>
-                    <div class="flex gap-2 mt-2"><input id="phBanN" type="number" min="1" max="168" inputmode="numeric" placeholder="Other" class="w-24 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold">
-                        <select id="phBanUnit" class="flex-1 px-3 py-2.5 rounded-lg border-2 border-rose-200 text-sm font-bold"><option value="hours">hours</option><option value="days">days</option></select>
-                        <button type="button" onclick="window.phBan('${code}', document.getElementById('phBanN').value, document.getElementById('phBanUnit').value)" class="px-4 rounded-lg bg-rose-600 text-white font-black text-sm">Ban</button></div>
+                    ${phBanControls(`window.phBanPick.bind(null,'${code}')`, false)}
                     ${v.banned ? `<div class="mt-2">${phBtn('<i class="fas fa-unlock mr-1"></i> Lift ban', `window.phBan('${code}',0)`, 'bg-slate-800 text-white')}</div>` : ''}</div>
                 <div class="border-t pt-4 space-y-2"><div class="text-xs font-black text-slate-500 uppercase">Slot</div>
                     <div class="flex gap-2"><select id="phMoveTo" class="flex-1 px-3 py-2.5 rounded-lg border-2 border-slate-200 text-sm font-bold"><option value="">Move to empty slot...</option>${otherFree.map(c => `<option>${c}</option>`).join('')}</select>
@@ -13081,7 +13210,8 @@
             btn.classList.add('bg-amber-500', 'text-white', 'border-amber-500');
             window._phReason = r;
         };
-        window.phGiveWithReason = function(code) {
+        window.phGiveWithReason = function(code, keep) {
+            const send = reason => keep ? window.phPermAdd(code, reason) : window.phMark(code, 'out', reason);
             const type = window._phReason;
             const note = (document.getElementById('phReasonNote') || {}).value || '';
             if (!type) { window.showToast('Choose the reason first.', 'error'); return; }
@@ -13092,14 +13222,14 @@
                 if (!fromDate || !toDate) { window.showToast('Enter the allowed days (from and to).', 'error'); return; }
                 if (toDate < fromDate) { window.showToast('"To" date must be on or after "From" date.', 'error'); return; }
                 window._phReason = null;
-                return window.phMark(code, 'out', { type, note: note.trim(), mode: 'days', fromDate, toDate });
+                return send({ type, note: note.trim(), mode: 'days', fromDate, toDate });
             }
             const from = phTimeRead('phPermFrom');
             const to = phTimeRead('phPermTo');
             if (!from || !to) { window.showToast('Enter the allowed time (from and to).', 'error'); return; }
             if (to <= from) { window.showToast('"To" time must be after "From" time.', 'error'); return; }
             window._phReason = null;
-            return window.phMark(code, 'out', { type, note: note.trim(), mode: 'time', from, to });
+            return send({ type, note: note.trim(), mode: 'time', from, to });
         };
         window._phPermMode = 'time';
         window.phPermMode = function(m) {
